@@ -1,0 +1,23 @@
+# Build outputs
+build/
+out/
+dist/
+*.o
+*.obj
+*.exe
+*.app/
+*.dSYM/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local runtime state / logs
+state.json
+room_measurement.json
+delay_trials.log

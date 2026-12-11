@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AudioSplit · 跨平台多音箱自由分频器</title>
+  <link rel="icon" type="image/svg+xml" href="logo.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header & Engine Controls -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">
+          <img src="logo.svg" alt="AudioSplit" width="38" height="38" draggable="false" />
+        </div>
+        <div>
+          <div class="brand-title">AudioSplit <span class="badge">Cross-Platform DSP</span></div>
+          <div class="brand-sub" id="statusText">正在初始化音频引擎...</div>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <!-- Input Meter -->
+        <div class="mini-meter" title="系统输入实时电平">
+          <span class="mini-meter-label">IN</span>
+          <div class="meter-bars">
+            <div class="meter-track"><div class="meter-fill" id="inMeterL"></div></div>
+            <div class="meter-track"><div class="meter-fill" id="inMeterR"></div></div>
+          </div>
+          <span class="meter-db" id="inMeterDb">-∞</span>
+        </div>
+
+        <!-- Master Volume -->
+        <div class="master-gain-box">
+          <label for="masterGainSlider">
+            <span>整体音量</span>
+            <strong id="masterGainVal" style="cursor:pointer" title="点击静音/恢复">100% (0.0 dB)</strong>
+          </label>
+          <input type="range" id="masterGainSlider" min="0" max="100" step="1" value="100" />
+        </div>
+
+        <!-- Test Signal -->
+        <div class="test-signal-box" title="内置测试信号，方便校准低音炮相位与延迟">
+          <label for="testSignalSelect">测试音</label>
+          <select id="testSignalSelect">
+            <option value="0">关闭（系统音频）</option>
+            <option value="6">⚡ 延迟对齐脉冲 (哒-哒合一)</option>
+            <option value="1">粉红噪声 (Pink)</option>
+            <option value="2">60 Hz 超低音</option>
+            <option value="3">100 Hz 低音</option>
+            <option value="4">1 kHz 中频</option>
+            <option value="5">25–4kHz 扫频</option>
+          </select>
+        </div>
+
+        <button class="btn btn-secondary" id="quickDelayBtn" title="2 秒极速测延迟并自动精准应用到音箱（重启引擎或换位置后点一下即可）">
+          ⚡ 2秒对延迟
+        </button>
+
+        <button class="btn btn-ghost" id="roomMeasureBtn" title="完整房间声学测量（延迟 + 21频段响应 + 相位，约 15 秒）">
+          🎙 完整测麦
+        </button>
+
+        <button class="btn btn-ghost" id="abSoloMainBtn" title="保持当前整体音量不变，一键切换「纯主箱原声（无低音炮无滤波）」与「当前 2.1」等响度 AB 对比">
+          🎧 纯主箱对比
+        </button>
+
+        <button class="btn btn-ghost" id="bypassBtn" title="一键直通对比（保留两路输出但跳过分频滤波）">
+          直通对比
+        </button>
+
+        <button class="btn btn-primary" id="engineToggleBtn">
+          <span class="status-dot" id="engineDot"></span>
+          <span id="engineToggleLabel">启动分频引擎</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Error / Permission Banner -->
+    <div class="alert-banner hidden" id="errorBanner">
+      <div class="alert-content">
+        <strong>提示：</strong>
+        <span id="errorBannerText"></span>
+      </div>
+      <button class="btn btn-sm btn-ghost" id="dismissErrorBtn">关闭</button>
+    </div>
+
+    <!-- Calibration Progress Banner -->
+    <div class="alert-banner cal-info hidden" id="calBanner">
+      <div class="alert-content">
+        <strong>🎙 声学测量：</strong>
+        <span id="calBannerText">准备中...</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button class="btn btn-sm btn-primary hidden" id="applyCalDelayBtn">一键应用实测延迟</button>
+        <span id="calBannerPct" style="font-weight:700;font-variant-numeric:tabular-nums;">0%</span>
+      </div>
+    </div>
+
+    <!-- Presets Toolbar -->
+    <section class="panel preset-panel">
+      <div class="preset-header">
+        <div class="section-title">预设方案</div>
+        <div class="preset-actions">
+          <button class="btn btn-sm btn-secondary" id="saveNewPresetBtn">+ 另存为预设</button>
+          <button class="btn btn-sm btn-ghost" id="updatePresetBtn">覆盖当前预设</button>
+          <button class="btn btn-sm btn-ghost" id="deletePresetBtn">删除预设</button>
+          <span class="divider"></span>
+          <button class="btn btn-sm btn-ghost" id="exportPresetsBtn" title="导出 JSON，可直接拷贝到 Windows 端导入">导出 JSON</button>
+          <button class="btn btn-sm btn-ghost" id="importPresetsBtn">导入 JSON</button>
+        </div>
+      </div>
+      <div class="preset-chips" id="presetList"></div>
+      <div class="preset-desc" id="presetDesc"></div>
+    </section>
+
+    <!-- Interactive Frequency Distribution Graph -->
+    <section class="panel graph-panel">
+      <div class="graph-header">
+        <div class="graph-title-group">
+          <div class="section-title">音频频段分布图（可直接在图上拖拽分频点）</div>
+          <div class="legend">
+            <span class="legend-item"><i class="dot" style="background:#5a82a6"></i><span id="legendA">通道 A · 主音箱</span></span>
+            <span class="legend-item"><i class="dot" style="background:#c07b5d"></i><span id="legendB">通道 B · 低音炮</span></span>
+            <span class="legend-item"><i class="dot dot-sum"></i>合成响应</span>
+          </div>
+        </div>
+        <div class="graph-tools">
+          <label class="toggle-chip" title="联动后拖动分频点会同步调整音箱 A 高通与音箱 B 低通">
+            <input type="checkbox" id="linkCrossoverCheck" />
+            <span>联动分频点</span>
+          </label>
+          <button class="btn btn-sm btn-ghost" id="swapBandsBtn" title="一键互换两个音箱的频段/滤波参数">⇄ 互换 A/B 频段</button>
+          <button class="btn btn-sm btn-ghost" id="refreshDevicesBtn" title="重新扫描系统音频输出设备">↻ 刷新设备</button>
+        </div>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="freqCanvas"></canvas>
+      </div>
+    </section>
+
+    <!-- Dual Speaker Channel Cards -->
+    <section class="channels-grid" id="channelsGrid"></section>
+  </div>
+
+  <!-- Save / Import Modal -->
+  <div class="modal-backdrop hidden" id="modalBackdrop">
+    <div class="modal-card">
+      <h3 id="modalTitle">保存预设</h3>
+      <div id="modalBody"></div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="modalCancelBtn">取消</button>
+        <button class="btn btn-primary" id="modalConfirmBtn">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

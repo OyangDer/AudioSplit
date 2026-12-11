@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <clipPath id="sq_5af">
+      <path d="M 232,0 L 792,0 C 940,0 1024,84 1024,232 L 1024,792 C 1024,940 940,1024 792,1024 L 232,1024 C 84,1024 0,940 0,792 L 0,232 C 0,84 84,0 232,0 Z"/>
+    </clipPath>
+    <clipPath id="frontClip_5af">
+      <circle cx="634" cy="406" r="196"/>
+    </clipPath>
+
+    <!-- Crisp flat silk-white background -->
+    <linearGradient id="bg_5af" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f4f6f9"/>
+    </linearGradient>
+
+    <!-- Back disc: flat matte Morandi clay (whisper-subtle linear tone, zero 3D ball shading) -->
+    <linearGradient id="backFlat_5af" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#d59476"/>
+      <stop offset="100%" stop-color="#c07b5d"/>
+    </linearGradient>
+
+    <!-- Front disc: flat translucent mist-blue frosted glass (zero 3D bubble sheen) -->
+    <linearGradient id="frontFlat_5af" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#d2e2ef" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#9db8ce" stop-opacity="0.62"/>
+    </linearGradient>
+
+    <!-- Whisper-thin flat frosted edge -->
+    <linearGradient id="frontEdge_5af" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="rgba(255,255,255,0.88)"/>
+      <stop offset="100%" stop-color="rgba(255,255,255,0.42)"/>
+    </linearGradient>
+
+    <!-- Very soft flat-layer frosted blur for overlap -->
+    <filter id="frostFlat_5af" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="12"/>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#sq_5af)">
+    <!-- Flat silk-white canvas -->
+    <rect width="1024" height="1024" fill="url(#bg_5af)"/>
+
+    <!-- 1. Back Disc: clean flat matte Morandi terracotta -->
+    <circle cx="418" cy="586" r="250" fill="url(#backFlat_5af)"/>
+
+    <!-- 2. Front Disc: flat translucent frosted glass with subtle optical overlap -->
+    <g clip-path="url(#frontClip_5af)">
+      <rect width="1024" height="1024" fill="url(#bg_5af)"/>
+      <circle cx="418" cy="586" r="250" fill="url(#backFlat_5af)" filter="url(#frostFlat_5af)" opacity="0.82"/>
+      <circle cx="634" cy="406" r="196" fill="#ffffff" opacity="0.28"/>
+      <circle cx="634" cy="406" r="196" fill="url(#frontFlat_5af)"/>
+    </g>
+
+    <!-- Ultra-clean 2.5px flat frosted hairline border on front disc -->
+    <circle cx="634" cy="406" r="195" fill="none" stroke="url(#frontEdge_5af)" stroke-width="3.5"/>
+
+    <!-- Subtle crisp outer hairline on white squircle -->
+    <path d="M 232,0 L 792,0 C 940,0 1024,84 1024,232 L 1024,792 C 1024,940 940,1024 792,1024 L 232,1024 C 84,1024 0,940 0,792 L 0,232 C 0,84 84,0 232,0 Z"
+          fill="none" stroke="rgba(15,23,42,0.08)" stroke-width="6"/>
+  </g>
+</svg>

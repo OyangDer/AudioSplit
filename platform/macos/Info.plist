@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleExecutable</key>
+    <string>AudioSplit</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.audiosplit.crossover</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>AudioSplit</string>
+    <key>CFBundleDisplayName</key>
+    <string>AudioSplit 分频器</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.2</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>AudioSplit 需要捕获系统音频流，用于实时多音箱分频与低音炮滤波处理。所有音频仅在本机内存中实时处理，不进行任何录制或上传。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>AudioSplit 需要临时使用本机麦克风测量双通道音箱的频响曲线与到达延迟，用于精准房间声学校准。所有测量仅在本机内存中完成，不保存录音文件。</string>
+</dict>
+</plist>
