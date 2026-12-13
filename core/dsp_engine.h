@@ -160,7 +160,7 @@ private:
     void reconfigureFiltersIfNeeded(size_t chIdx, const SpeakerChannelConfig& cfg);
     float generateTestSample(TestSignalMode mode);
     static float linearToDb(float v);
-    static float softLimit(float x);
+
 
     double sampleRate_ = 48000.0;
     TripleBuffer<RoutingConfig> configQueue_;
@@ -168,6 +168,7 @@ private:
 
     std::array<ChannelDSPState, 2> channels_;
     double currentMasterGain_ = 1.0;
+    double limiterGain_ = 1.0;
 
     // Test signal state
     double oscPhase_ = 0.0;

@@ -18,7 +18,7 @@ MAC_SRCS := platform/macos/dual_output.mm \
 	platform/macos/room_calibrator.mm \
 	platform/macos/main.mm
 
-UI_FILES := ui/index.html ui/styles.css ui/app.js ui/logo.svg
+UI_FILES := ui/index.html ui/styles.css ui/room_tuning.js ui/app.js ui/logo.svg
 
 .PHONY: all app test run clean
 
@@ -33,7 +33,7 @@ app: $(APP_BIN) platform/macos/Info.plist platform/macos/AppIcon.icns $(UI_FILES
 	@touch $(APP_BUNDLE)
 	@echo "✅ Built $(APP_BUNDLE)"
 
-$(APP_BIN): $(CORE_SRCS) $(MAC_SRCS) core/types.h core/capture_reader.h core/biquad.h core/dsp_engine.h core/preset_store.h core/app_controller.h platform/audio_backend.h platform/macos/macos_audio_backend.h platform/macos/room_calibrator.h platform/macos/dual_output.h platform/macos/driver/output.h
+$(APP_BIN): $(CORE_SRCS) $(MAC_SRCS) core/measurement_grid.h core/types.h core/capture_reader.h core/biquad.h core/dsp_engine.h core/preset_store.h core/app_controller.h platform/audio_backend.h platform/macos/macos_audio_backend.h platform/macos/room_calibrator.h platform/macos/dual_output.h platform/macos/driver/output.h
 	@mkdir -p $(BUILD_DIR)/obj $(APP_BUNDLE)/Contents/MacOS
 	$(CXX) $(CXXFLAGS) -c core/dsp_engine.cpp -o $(BUILD_DIR)/obj/dsp_engine.o
 	$(CXX) $(CXXFLAGS) -c core/preset_store.cpp -o $(BUILD_DIR)/obj/preset_store.o
@@ -86,3 +86,13 @@ $(BUILD_DIR)/test_driver: tests/test_driver.cpp $(DRIVER_SRC)/driver.cpp $(DRIVE
 ifeq ($(shell uname -s),Darwin)
 test: test-driver
 endif
+
+.PHONY: test-tuning
+test: test-tuning
+test-tuning: $(BUILD_DIR)/test_calibration
+	@$(BUILD_DIR)/test_calibration
+	@if command -v node >/dev/null; then node tests/test_tuning.js; else echo "Node.js unavailable, skipping tuning JS tests"; fi
+
+$(BUILD_DIR)/test_calibration: tests/test_calibration.cpp $(CORE_SRCS) $(wildcard core/*.h) platform/audio_backend.h
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) tests/test_calibration.cpp $(CORE_SRCS) -o $@

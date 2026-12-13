@@ -44,6 +44,9 @@ public:
     // Synchronize the virtual output on a control tick. True means the OS changed the gain.
     virtual bool syncMasterVolume(double& gainDb) { (void)gainDb; return false; }
     virtual bool isRouting() const { return isRunning(); }
+    virtual bool isRoutingTo(const std::array<std::string, 2>& devices) const {
+        return isRouting() && !devices[0].empty() && !devices[1].empty() && devices[0] != devices[1];
+    }
 
     // Optional OS hardware volume control (0.0..1.0) & unmute for devices like 3.5mm Built-in Headphones.
     virtual bool setDeviceHardwareVolume(const std::string& deviceUid, float scalarVolume) {

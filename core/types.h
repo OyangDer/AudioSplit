@@ -70,6 +70,7 @@ struct Preset {
     std::string name;
     std::string description;
     bool builtin = false;
+    bool recallDelay = false; // Explicitly saved measurement, not a generic EQ preset.
     bool linkCrossover = false;
     double linkedFreqHz = 90.0;
     std::array<SpeakerChannelConfig, 2> channels;

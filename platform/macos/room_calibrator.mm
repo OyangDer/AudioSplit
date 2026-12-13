@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 
 #include "../../core/preset_store.h"
+#include "../../core/measurement_grid.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -102,6 +103,7 @@ size_t findPeakIndex(const std::vector<float>& signal,
     outPeakVal = 0.0;
     if (signal.size() <= refChirp.size() || startIdx >= endIdx) return startIdx;
     const size_t maxIdx = std::min(endIdx, signal.size() - refChirp.size());
+    if (startIdx >= maxIdx) return startIdx;
     const size_t len = maxIdx - startIdx;
     std::vector<double> env(len, 0.0);
     double globalMax = 0.0;
@@ -156,14 +158,14 @@ std::string fmtVal(double v) {
     return oss.str();
 }
 
-std::string makeStatusJson(bool running, int percent, const std::string& msg, bool done, bool ok, double recA = -1.0, double recB = -1.0, bool autoApply = false) {
+std::string makeStatusJson(bool running, int percent, const std::string& msg, bool done, bool ok, double recA = -1.0, double recB = -1.0, const std::string& measurement = "") {
     std::ostringstream oss;
     oss << "{\"running\":" << (running ? "true" : "false")
         << ",\"percent\":" << percent
         << ",\"message\":\"" << PresetStore::escapeJsonString(msg) << "\""
         << ",\"done\":" << (done ? "true" : "false")
-        << ",\"ok\":" << (ok ? "true" : "false")
-        << ",\"autoApply\":" << (autoApply ? "true" : "false");
+        << ",\"ok\":" << (ok ? "true" : "false");
+    if (!measurement.empty()) oss << ",\"measurement\":" << measurement;
     if (recA >= 0.0 && recB >= 0.0) {
         oss << ",\"recommendedDelayA\":" << fmtVal(recA)
             << ",\"recommendedDelayB\":" << fmtVal(recB);
@@ -178,6 +180,7 @@ std::atomic<bool> gMeasuring{false};
 
 void runMacOSRoomMeasurement(DSPEngine* engine,
                              const std::string& outputJsonPath,
+                             std::array<std::string, 2> devices,
                              bool quickDelayOnly,
                              std::function<void(const std::string& statusJson)> progressCb) {
     if (!engine) {
@@ -188,11 +191,11 @@ void runMacOSRoomMeasurement(DSPEngine* engine,
         return;
     }
 
-    auto emit = [progressCb](bool running, int pct, const std::string& msg, bool done = false, bool ok = true, double recA = -1.0, double recB = -1.0, bool autoApply = false) {
-        if (progressCb) progressCb(makeStatusJson(running, pct, msg, done, ok, recA, recB, autoApply));
+    auto emit = [progressCb](bool running, int pct, const std::string& msg, bool done = false, bool ok = true, double recA = -1.0, double recB = -1.0, const std::string& measurement = "") {
+        if (progressCb) progressCb(makeStatusJson(running, pct, msg, done, ok, recA, recB, measurement));
     };
 
-    emit(true, 5, quickDelayOnly ? "正在进行 2 秒极速延迟校准..." : "正在请求麦克风权限...");
+    emit(true, 5, quickDelayOnly ? "正在准备快速测量延迟…" : "正在请求麦克风权限...");
 
     NSString* nsOutputPath = [NSString stringWithUTF8String:outputJsonPath.c_str()];
 
@@ -204,7 +207,7 @@ void runMacOSRoomMeasurement(DSPEngine* engine,
         }
 
         std::string safeOutputPath = nsOutputPath ? std::string([nsOutputPath UTF8String]) : "";
-        std::thread([engine, safeOutputPath, quickDelayOnly, emit]() {
+        std::thread([engine, safeOutputPath, devices, quickDelayOnly, emit]() {
             @autoreleasepool {
                 // Open Default Input Device directly via Core Audio HAL (zero interference with output devices!)
                 AudioObjectID micDev = kAudioObjectUnknown;
@@ -274,8 +277,15 @@ void runMacOSRoomMeasurement(DSPEngine* engine,
                     refChirp[i] = static_cast<float>(std::sin(ph) * win);
                 }
 
+                auto validCapture = [micSr](const std::vector<float>& samples, double minSeconds) {
+                    return samples.size() >= minSeconds * micSr &&
+                        std::all_of(samples.begin(), samples.end(), [](float x) {
+                            return std::isfinite(x) && std::abs(x) < 0.999f;
+                        });
+                };
+
                 // 0. Measure ambient noise floor (350ms)
-                emit(true, 8, quickDelayOnly ? "测量延迟脉冲中（约 2 秒，请保持安静）..." : "测量环境底噪，请保持安静（约 14 秒）...");
+                emit(true, 8, quickDelayOnly ? "测量延迟脉冲中（约 3 秒，请保持安静）..." : "测量环境底噪，请保持安静（约 22 秒）...");
                 cal.mode.store(1, std::memory_order_release);
                 cal.targetMask.store(0, std::memory_order_relaxed);
                 cal.amplitude.store(0.20f, std::memory_order_relaxed);
@@ -290,11 +300,14 @@ void runMacOSRoomMeasurement(DSPEngine* engine,
                     std::this_thread::sleep_for(std::chrono::milliseconds(350));
                     capture->recording.store(false, std::memory_order_release);
                     auto noiseBuf = capture->snapshot();
+                    if (!validCapture(noiseBuf, 0.2)) {
+                        cleanup();
+                        emit(false, 100, "麦克风底噪采集异常，请检查输入设备和电平后重测。", true, false);
+                        return;
+                    }
                     double noiseEnergy = 0.0;
                     for (float s : noiseBuf) noiseEnergy += static_cast<double>(s) * s;
-                    if (!noiseBuf.empty()) {
-                        noiseFloorDb = 20.0 * std::log10(std::sqrt(noiseEnergy / noiseBuf.size()) + 1e-7);
-                    }
+                    noiseFloorDb = 20.0 * std::log10(std::sqrt(noiseEnergy / noiseBuf.size()) + 1e-7);
                 }
 
                 // 1. Measure exact arrival delay (3 chirp pairs: A at t=0, B at t=+500ms)
@@ -313,6 +326,7 @@ void runMacOSRoomMeasurement(DSPEngine* engine,
                     capture->recording.store(false, std::memory_order_release);
                     auto rec = capture->snapshot();
 
+                    if (!validCapture(rec, 0.75)) continue;
                     const size_t splitAEnd = std::min(rec.size(), static_cast<size_t>(0.42 * micSr));
                     double peakAVal = 0.0, peakBVal = 0.0;
                     size_t idxA = findPeakIndex(rec, refChirp, 0, splitAEnd, peakAVal);
@@ -346,29 +360,27 @@ void runMacOSRoomMeasurement(DSPEngine* engine,
                     medianDeltaMs = deltaSamplesMs[deltaSamplesMs.size() / 2];
                 }
 
+                // A missing chirp must never turn into a recommendation to zero both delays.
+                const auto consistent = std::count_if(deltaSamplesMs.begin(), deltaSamplesMs.end(),
+                    [medianDeltaMs](double x) { return std::abs(x - medianDeltaMs) <= 0.5; });
+                if (consistent < 2 || std::abs(medianDeltaMs) > 150) {
+                    cleanup();
+                    emit(false, 100, "两路脉冲不清晰或延迟不稳定，请检查音箱和麦克风后重测。", true, false);
+                    return;
+                }
                 if (quickDelayOnly) {
                     const float recDelayA = (medianDeltaMs > 0.0) ? static_cast<float>(medianDeltaMs) : 0.0f;
                     const float recDelayB = (medianDeltaMs < 0.0) ? static_cast<float>(-medianDeltaMs) : 0.0f;
                     cleanup();
-                    if (deltaSamplesMs.empty()) {
-                        emit(false, 100, "未检测到清晰脉冲信号，请确认两只音箱未静音且麦克风未被遮挡", true, false);
-                        return;
-                    }
-                    std::ostringstream msg;
-                    msg << "极速对齐完成并已自动应用：";
-                    if (recDelayB > 0.05f) msg << "通道 B 延迟 " << fmtVal(recDelayB) << " ms";
-                    else if (recDelayA > 0.05f) msg << "通道 A 延迟 " << fmtVal(recDelayA) << " ms";
-                    else msg << "零延迟差";
-                    emit(false, 100, msg.str(), true, true, recDelayA, recDelayB, true);
+                    emit(false, 100, "延迟测量完成，等待确认。", true, true, recDelayA, recDelayB);
                     return;
                 }
 
-                // 2. Stepped-sine frequency response (21 bands: 32 Hz - 6000 Hz)
-                const std::vector<double> freqs = {
-                    32, 40, 48, 56, 65, 75, 88, 100, 115, 135,
-                    160, 190, 230, 280, 350, 450, 600, 900, 1500, 3000, 6000
-                };
-
+                const auto grid = measurementGrid(micSr);
+                const auto& mainFreqs = grid.main;
+                const auto& freqs = grid.sub;
+                const auto& bassFreqs = grid.combined;
+                bool invalidSweep = false;
                 auto runSweep = [&](int targetMask, bool invertB, float dA, float dB, const std::vector<double>& fList, int pctStart, int pctEnd, const std::string& label) {
                     std::vector<double> res;
                     res.reserve(fList.size());
@@ -390,25 +402,31 @@ void runMacOSRoomMeasurement(DSPEngine* engine,
                         std::this_thread::sleep_for(std::chrono::milliseconds(135));
                         capture->recording.store(false, std::memory_order_release);
                         auto rec = capture->snapshot();
+                        if (!validCapture(rec, 0.08)) invalidSweep = true;
                         res.push_back(measureFreqDb(rec, micSr, fList[i], 0));
                     }
                     cal.targetMask.store(0, std::memory_order_relaxed);
                     return res;
                 };
 
-                auto respA = runSweep(1, false, 0.0f, 0.0f, freqs, 25, 52, "步骤 2/4：测量通道 A (主音箱) 原始频响");
-                auto respB = runSweep(2, false, 0.0f, 0.0f, freqs, 52, 78, "步骤 3/4：测量通道 B (低音炮) 原始频响");
+                auto respA = runSweep(1, false, 0.0f, 0.0f, mainFreqs, 25, 56, "步骤 2/4：测量通道 A (主音箱) 原始频响");
+                auto respB = runSweep(2, false, 0.0f, 0.0f, freqs, 56, 78, "步骤 3/4：测量通道 B (低音炮) 原始频响");
 
                 const float recDelayA = (medianDeltaMs > 0.0) ? static_cast<float>(medianDeltaMs) : 0.0f;
                 const float recDelayB = (medianDeltaMs < 0.0) ? static_cast<float>(-medianDeltaMs) : 0.0f;
-                std::vector<double> bassFreqs(freqs.begin(), freqs.begin() + 14);
                 auto comb0 = runSweep(3, false, recDelayA, recDelayB, bassFreqs, 78, 89, "步骤 4/4：测量双箱 0° 合声相位");
                 auto comb180 = runSweep(3, true, recDelayA, recDelayB, bassFreqs, 89, 98, "步骤 4/4：测量双箱 180° 反相合声");
 
                 cleanup();
+                if (invalidSweep) {
+                    emit(false, 100, "麦克风采集不完整或出现削波，请检查输入电平后重测。", true, false);
+                    return;
+                }
 
                 std::ostringstream js;
                 js << "{\n";
+                js << "  \"deviceUids\": [\"" << PresetStore::escapeJsonString(devices[0])
+                   << "\", \"" << PresetStore::escapeJsonString(devices[1]) << "\"],\n";
                 js << "  \"micSampleRate\": " << fmtVal(micSr) << ",\n";
                 js << "  \"noiseFloorDb\": " << fmtVal(noiseFloorDb) << ",\n";
                 js << "  \"deltaMs_B_minus_A\": " << fmtVal(medianDeltaMs) << ",\n";
@@ -423,7 +441,8 @@ void runMacOSRoomMeasurement(DSPEngine* engine,
                     js << "]" << (comma ? "," : "") << "\n";
                 };
                 writeArr("deltaTrialsMs", deltaSamplesMs, true);
-                writeArr("freqsHz", freqs, true);
+                writeArr("freqsHz", mainFreqs, true);
+                writeArr("subFreqsHz", freqs, true);
                 writeArr("speakerA_dB", respA, true);
                 writeArr("speakerB_dB", respB, true);
                 writeArr("bassFreqsHz", bassFreqs, true);
@@ -433,25 +452,14 @@ void runMacOSRoomMeasurement(DSPEngine* engine,
 
                 std::ofstream ofs(safeOutputPath, std::ios::trunc);
                 ofs << js.str();
-                const bool wroteOk = ofs.good();
                 ofs.close();
 
-                if (!wroteOk) {
+                if (!ofs.good()) {
                     emit(false, 100, "测量结束但写入报告文件失败：" + safeOutputPath, true, false);
                     return;
                 }
 
-                std::ostringstream summary;
-                summary << "测量完成！实测延迟差: ";
-                if (recDelayB > 0.05f) {
-                    summary << "通道 B 需加 " << fmtVal(recDelayB) << " ms";
-                } else if (recDelayA > 0.05f) {
-                    summary << "通道 A 需加 " << fmtVal(recDelayA) << " ms";
-                } else {
-                    summary << "几乎零延迟差";
-                }
-                summary << "（可点击右侧按钮一键应用精确延迟）";
-                emit(false, 100, summary.str(), true, true, recDelayA, recDelayB);
+                emit(false, 100, "完整测麦完成，等待确认。", true, true, recDelayA, recDelayB, js.str());
             }
         }).detach();
     }];

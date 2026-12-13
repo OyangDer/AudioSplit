@@ -30,10 +30,13 @@ public:
     // Direct native menu bar / tray helpers.
     bool isEngineRunning() const;
     bool isRouting() const { return backend_ && backend_->isRouting(); }
+    bool canMeasure(std::array<std::string, 2>* devices = nullptr) const;
     bool syncOutput();
     void serviceDevices() { if (backend_) backend_->serviceDevices(); }
     void toggleEngine();
     void stopEngine();
+    // One explicit confirmation can save, apply, or do both in the same transaction.
+    std::string confirmCalibration(const std::string& action, const std::string& payloadJson);
     void applyPresetById(const std::string& presetId);
     void refreshDevicesAndEmit();
     std::vector<std::pair<std::string, std::string>> listPresetSummaries() const;

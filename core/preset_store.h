@@ -31,6 +31,7 @@ public:
 
     // JSON parsing helpers for UI commands and preset import.
     static bool parseRoutingConfig(const std::string& json, RoutingConfig& inOutConfig);
+    static bool parseCalibrationBatch(const std::string& json, std::array<std::string, 2>& devices, std::vector<Preset>& presets);
     static bool parsePreset(const std::string& json, Preset& outPreset);
     static bool parseAppState(const std::string& json, AppState& outState);
     static std::string escapeJsonString(const std::string& s);

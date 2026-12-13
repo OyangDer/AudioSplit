@@ -29,6 +29,7 @@ public:
     void serviceDevices() override;
     bool syncMasterVolume(double& gainDb) override;
     bool isRouting() const override { return isRunning() && routing_.load(); }
+    bool isRoutingTo(const std::array<std::string, 2>& devices) const override;
     bool setDeviceHardwareVolume(const std::string& deviceUid, float scalarVolume) override;
 
     // 3-Stage Isolated IOProc callbacks:

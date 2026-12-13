@@ -55,12 +55,12 @@
           </select>
         </div>
 
-        <button class="btn btn-secondary" id="quickDelayBtn" title="2 秒极速测延迟并自动精准应用到音箱（重启引擎或换位置后点一下即可）">
-          ⚡ 2秒对延迟
+        <button class="btn btn-secondary" id="quickDelayBtn" title="测量两箱延迟，查看并确认后应用">
+          ⚡ 快速测延迟
         </button>
 
-        <button class="btn btn-ghost" id="roomMeasureBtn" title="完整房间声学测量（延迟 + 21频段响应 + 相位，约 15 秒）">
-          🎙 完整测麦
+        <button class="btn btn-ghost" id="roomMeasureBtn" title="完整测麦约 29 秒，测完可切换目标曲线，分别保存拟合结果。">
+          🎙 测麦与调音
         </button>
 
         <button class="btn btn-ghost" id="abSoloMainBtn" title="保持当前整体音量不变，一键切换「纯主箱原声（无低音炮无滤波）」与「当前 2.1」等响度 AB 对比">
@@ -94,16 +94,72 @@
         <span id="calBannerText">准备中...</span>
       </div>
       <div style="display:flex;align-items:center;gap:8px;">
-        <button class="btn btn-sm btn-primary hidden" id="applyCalDelayBtn">一键应用实测延迟</button>
         <span id="calBannerPct" style="font-weight:700;font-variant-numeric:tabular-nums;">0%</span>
       </div>
     </div>
+
+    <section class="panel tuning-panel hidden" id="tuningPanel" aria-labelledby="tuningTitle">
+      <div class="tuning-heading">
+        <h2 id="tuningTitle" class="section-title">本地调音建议</h2>
+        <span class="badge">尚未应用</span>
+        <span id="tuningSummary"></span>
+      </div>
+      <div id="fitChoices" class="hidden">
+        <div class="fit-picker">
+          <strong>拟合目标</strong>
+          <div class="preset-chips" role="group" aria-label="拟合目标" id="fitProfiles"></div>
+        </div>
+        <div id="fitPreview" class="hidden">
+          <div class="fit-legend">
+            <span id="fitRange"></span>
+            <span id="fitError" title="各有效测点相对目标的均方根偏差，基线和拟合均按相对电平估算"></span>
+            <span class="fit-reference" title="用原始测量和分频参数估算，未计入原 EQ">测量基线</span>
+            <span class="fit-goal">风格参考曲线</span>
+            <span class="fit-result">预计拟合</span>
+          </div>
+          <div id="bassChanges" title="与当前配置相比，两路均正常启用时 B 通道滤波与增益的变化。数字电平估算，不代表实测声压。"></div>
+          <svg id="fitPlot" viewBox="0 0 960 160" role="img" aria-label="测量基线、目标曲线和预计拟合的相对频响"></svg>
+        </div>
+      </div>
+      <details id="tuningDetails" open>
+      <summary>查看参数与测量依据</summary>
+      <table class="tuning-table">
+        <thead><tr><th>参数</th><th>当前</th><th>建议</th><th>测量依据</th></tr></thead>
+        <tbody id="tuningRows"></tbody>
+      </table>
+      </details>
+      <p id="tuningNotes"></p>
+      <div class="tuning-actions">
+        <label>处理方式
+          <select id="tuningMode">
+            <option value="applyCalibration">仅应用</option>
+            <option value="saveCalibration">另存为新预设</option>
+            <option value="overwriteCalibration">覆盖已有预设</option>
+          </select>
+        </label>
+        <label class="hidden" id="targetField">覆盖目标
+          <select id="tuningTarget"></select>
+        </label>
+        <label class="hidden" id="nameField">预设名称
+          <input id="tuningName" type="text" placeholder="例如：书桌夜间听音" maxlength="60" autocomplete="off" />
+        </label>
+        <label id="applyField" class="hidden"><input id="applyOnSave" type="checkbox" />同时应用</label>
+        <div class="tuning-buttons">
+          <button class="btn btn-secondary hidden" id="batchTuning">批量添加</button>
+          <button class="btn btn-ghost" id="discardTuning">取消</button>
+          <button class="btn btn-primary" id="confirmTuning">确认应用</button>
+        </div>
+      </div>
+      <p class="hidden" id="tuningSaved" role="status"></p>
+      <p class="hidden" id="tuningError" role="alert"></p>
+    </section>
 
     <!-- Presets Toolbar -->
     <section class="panel preset-panel">
       <div class="preset-header">
         <div class="section-title">预设方案</div>
         <div class="preset-actions">
+          <button class="btn btn-sm btn-secondary" id="reuseMeasureBtn" title="从上次完整测麦报告重新拟合，不播放测试音">用上次测麦</button>
           <button class="btn btn-sm btn-secondary" id="saveNewPresetBtn">+ 另存为预设</button>
           <button class="btn btn-sm btn-ghost" id="updatePresetBtn">覆盖当前预设</button>
           <button class="btn btn-sm btn-ghost" id="deletePresetBtn">删除预设</button>
@@ -112,7 +168,7 @@
           <button class="btn btn-sm btn-ghost" id="importPresetsBtn">导入 JSON</button>
         </div>
       </div>
-      <div class="preset-chips" id="presetList"></div>
+      <div class="preset-groups" id="presetList"></div>
       <div class="preset-desc" id="presetDesc"></div>
     </section>
 
@@ -157,6 +213,7 @@
     </div>
   </div>
 
+  <script src="room_tuning.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

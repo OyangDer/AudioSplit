@@ -714,6 +714,12 @@ bool MacOSAudioBackend::syncMasterVolume(double& gainDb) {
     return changed;
 }
 
+bool MacOSAudioBackend::isRoutingTo(const std::array<std::string, 2>& devices) const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return AudioBackend::isRoutingTo(devices) && activeA_ == devices[0] && activeB_ == devices[1] &&
+           findDeviceByUID(activeA_) == deviceAID_ && findDeviceByUID(activeB_) == deviceBID_;
+}
+
 bool MacOSAudioBackend::isRunning() const {
     return running_.load(std::memory_order_acquire);
 }

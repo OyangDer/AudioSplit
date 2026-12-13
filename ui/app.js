@@ -202,11 +202,10 @@
   const abSoloMainBtn = document.getElementById('abSoloMainBtn');
   const quickDelayBtn = document.getElementById('quickDelayBtn');
   const roomMeasureBtn = document.getElementById('roomMeasureBtn');
+  const reuseMeasureBtn = document.getElementById('reuseMeasureBtn');
   const calBanner = document.getElementById('calBanner');
   const calBannerText = document.getElementById('calBannerText');
   const calBannerPct = document.getElementById('calBannerPct');
-  const applyCalDelayBtn = document.getElementById('applyCalDelayBtn');
-  let lastMeasuredDelay = null;
   const masterGainSlider = document.getElementById('masterGainSlider');
   const masterGainVal = document.getElementById('masterGainVal');
   const testSignalSelect = document.getElementById('testSignalSelect');
@@ -369,19 +368,35 @@
 
   function renderPresets() {
     if (!appState) return;
-    presetList.innerHTML = '';
-    let activePreset = null;
-    appState.presets.forEach((p) => {
-      const isActive = p.id === appState.activePresetId;
-      if (isActive) activePreset = p;
-      const btn = document.createElement('button');
-      btn.className = 'preset-chip' + (isActive ? ' active' : '');
-      btn.innerHTML = `<span>${escapeHtml(p.name)}</span>${p.builtin ? '' : '<span class="tag-custom">自定义</span>'}`;
-      btn.addEventListener('click', () => {
-        Bridge.send('applyPreset', { id: p.id });
-      });
-      presetList.appendChild(btn);
-    });
+    presetList.replaceChildren();
+    const activePreset = appState.presets.find(p => p.id === appState.activePresetId);
+    const groups = { '分频方案': [], '我的预设': [] };
+    for (const p of appState.presets) {
+      const group = p.builtin ? '分频方案' : '我的预设';
+      groups[group].push(p);
+    }
+    for (const [label, presets] of Object.entries(groups)) {
+      if (!presets.length) continue;
+      const row = document.createElement('div');
+      row.className = 'preset-group';
+      row.setAttribute('role', 'group');
+      row.setAttribute('aria-label', label);
+      const title = document.createElement('span');
+      title.textContent = label;
+      const chips = document.createElement('div');
+      chips.className = 'preset-chips';
+      for (const p of presets) {
+        const btn = document.createElement('button');
+        btn.className = 'preset-chip' + (p === activePreset ? ' active' : '');
+        btn.setAttribute('aria-pressed', String(p === activePreset));
+        btn.textContent = p.name;
+        btn.title = p.description;
+        btn.addEventListener('click', () => Bridge.send('applyPreset', { id: p.id }));
+        chips.appendChild(btn);
+      }
+      row.append(title, chips);
+      presetList.appendChild(row);
+    }
 
     presetDesc.textContent = activePreset && activePreset.description
       ? activePreset.description
@@ -1054,40 +1069,367 @@
     });
   }
 
-  if (quickDelayBtn) {
-    quickDelayBtn.addEventListener('click', () => {
-      calBanner.classList.remove('hidden');
-      calBannerText.textContent = '正在进行 2 秒极速延迟对齐，请暂停音乐保持安静...';
-      calBannerPct.textContent = '0%';
-      if (applyCalDelayBtn) applyCalDelayBtn.classList.add('hidden');
-      quickDelayBtn.disabled = true;
-      if (roomMeasureBtn) roomMeasureBtn.disabled = true;
-      Bridge.send('startQuickDelay');
+  // A review is tied to the measured pair and the original filter settings.
+  // The master slider can still be used independently while reviewing.
+  const tuningPanel = document.getElementById('tuningPanel');
+  const mode = document.getElementById('tuningMode');
+  const target = document.getElementById('tuningTarget');
+  const tuningName = document.getElementById('tuningName');
+  const confirmTuning = document.getElementById('confirmTuning');
+  const discardTuning = document.getElementById('discardTuning');
+  let measurementKey = '';
+  let pendingReview = null;
+  let submitting = false;
+
+  function reviewKey() {
+    const cfg = appState.config;
+    const hardware = cfg.deviceUids.map(uid => {
+      const d = devices.find(item => item.uid === uid);
+      return d && [d.uid, Math.round(d.hardwareVolume * 100), d.hardwareMuted];
     });
+    return JSON.stringify([appState.activePresetId, cfg.deviceUids, hardware,
+      cfg.linkCrossover, cfg.linkedFreqHz, cfg.channels],
+      (_, v) => typeof v === 'number' ? Math.round(v * 1000) / 1000 : v);
   }
 
-  if (roomMeasureBtn) {
-    roomMeasureBtn.addEventListener('click', () => {
-      calBanner.classList.remove('hidden');
-      calBannerText.textContent = '准备启动完整声学测量，请暂停音乐并保持安静...';
-      calBannerPct.textContent = '0%';
-      if (applyCalDelayBtn) applyCalDelayBtn.classList.add('hidden');
-      roomMeasureBtn.disabled = true;
-      if (quickDelayBtn) quickDelayBtn.disabled = true;
-      Bridge.send('startRoomMeasure');
-    });
+  function reviewError(message) {
+    const error = document.getElementById('tuningError');
+    error.textContent = message;
+    error.classList.toggle('hidden', !message);
   }
 
-  if (applyCalDelayBtn) {
-    applyCalDelayBtn.addEventListener('click', () => {
-      if (!appState || !lastMeasuredDelay) return;
-      appState.config.channels[0].delayMs = Math.round(lastMeasuredDelay.a * 10) / 10;
-      appState.config.channels[1].delayMs = Math.round(lastMeasuredDelay.b * 10) / 10;
-      renderChannels();
-      pushConfig(true);
-      calBannerText.textContent = `已精确应用实测延迟：音箱 A ${appState.config.channels[0].delayMs.toFixed(1)} ms / 音箱 B ${appState.config.channels[1].delayMs.toFixed(1)} ms（如需写入当前预设，点一下「覆盖当前预设」即可）`;
-    });
+  function dismissReview() {
+    pendingReview = null;
+    reviewSession = null;
+    tuningPanel.classList.add('hidden');
+    calBanner.classList.add('hidden');
   }
+
+  function beginMeasurement(quick) {
+    if (!appState || submitting) return;
+    const [a, b] = appState.config.deviceUids;
+    if (!a || !b || a === b || ![a, b].every(uid => devices.some(d => d.uid === uid))) {
+      showError('测量需要两台不同的输出设备，请先选择音箱 A 和 B。');
+      return;
+    }
+    showError('');
+    dismissReview();
+    measurementKey = reviewKey();
+    reuseMeasureBtn.disabled = quickDelayBtn.disabled = roomMeasureBtn.disabled = true;
+    window.__onAudioSplitCalibration({ running: true, percent: 0,
+      message: quick ? '正在准备测量延迟，请保持安静…' : '正在准备完整测麦，请暂停音乐并保持安静…' });
+    if (!Bridge.send(quick ? 'startQuickDelay' : 'startRoomMeasure')) {
+      window.__onAudioSplitCalibration({ done: true, ok: false, message: '请在 AudioSplit 应用中测量。' });
+    }
+  }
+
+  quickDelayBtn.addEventListener('click', () => beginMeasurement(true));
+  roomMeasureBtn.addEventListener('click', () => beginMeasurement(false));
+
+  reuseMeasureBtn.addEventListener('click', () => {
+    if (!appState || submitting) return;
+    if (!telemetry.running) return showError('请先启动分频引擎并选中双音响输出。');
+    if (!Bridge.send('readRoomReport')) showError('请在 AudioSplit 应用中打开测麦报告。');
+  });
+
+  window.__onAudioSplitReport = (report, timestamp) => {
+    if (!appState || submitting || roomMeasureBtn.disabled) return;
+    try {
+      const status = RoomTuning.reviewReport(appState.config, report);
+      const key = reviewKey();
+      const date = new Date(timestamp * 1000).toLocaleString('zh-CN');
+      const source = report.deviceUids ? '两路输出设备与上次一致。' : '这份旧报告未记录音箱和 A/B 顺序，请确认设备一致。';
+      openModal('用上次测麦重新拟合', `<p>${escapeHtml(date)} · ${source}</p>
+        <p>请确认摆位和硬件音量没有变化。只预览建议，不播放测试音，也不会切换当前预设。</p>`, () => {
+        if (key !== reviewKey() || !telemetry.running || roomMeasureBtn.disabled) {
+          return showError('设备或参数发生变化，请重新打开报告。');
+        }
+        showError('');
+        dismissReview();
+        measurementKey = key;
+        renderReview(status);
+      }, '预览建议');
+    } catch (error) {
+      showError(error.message);
+    }
+  };
+
+  const applyOnSave = document.getElementById('applyOnSave');
+  const fitProfiles = document.getElementById('fitProfiles');
+  const tuningSaved = document.getElementById('tuningSaved');
+  let reviewSession = null;
+  let suggestedName = '';
+
+  function drawFit({ points, bassChanges }) {
+    document.getElementById('bassChanges').textContent = '低音炮相对当前设置（预计）  ' +
+      bassChanges.map(({hz, delta}) => {
+        const v = Math.round(delta * 10) / 10;
+        return hz + ' Hz  ' + (v > 0 ? '+' : '') + v.toFixed(1) + ' dB';
+      }).join('   ·   ');
+    const first = points[0].hz, last = points.at(-1).hz;
+    const range = Math.max(10, ...points.flatMap(p => [Math.abs(p.before), Math.abs(p.after)]));
+    const limit = 4 * Math.ceil(range / 4);
+    const x = hz => 46 + 888 * Math.log(hz / first) / Math.log(last / first);
+    const y = value => 70 - 60 * value / limit;
+    const path = key => points.map(p => x(p.hz).toFixed(2) + ',' + y(p[key]).toFixed(2)).join(' ');
+    const lines = [-limit, -limit/2, 0, limit/2, limit].map(v =>
+      `<line x1="46" x2="934" y1="${y(v)}" y2="${y(v)}" stroke="${v ? '#e2e7ee' : '#c3cdd7'}"/>
+       <text x="37" y="${y(v) + 4}" text-anchor="end">${v > 0 ? '+' : ''}${v}</text>`).join('');
+    const ticks = [first, ...[65, 100, 200, 400, 800, 1500, 3000, 6000].filter(v => v > first*1.3 && v < last/1.3), last];
+    const labels = ticks.map(hz =>
+      `<text x="${x(hz)}" y="150" text-anchor="middle">${hz >= 1000 ? hz/1000 + 'k' : hz}</text>`).join('');
+    document.getElementById('fitPlot').innerHTML =
+      `<g fill="#62748a" font-size="10.5">${lines}${labels}</g>
+       <g fill="none" stroke-linejoin="round" stroke-linecap="round">
+         <polyline points="${path('before')}" stroke="#9ba8b9" stroke-width="1.4"/>
+         <polyline points="${path('after')}" stroke="#3b826d" stroke-width="2.5"/>
+         <polyline points="${path('goal')}" stroke="#c07b5d" stroke-dasharray="5 5" stroke-width="2"/>
+       </g>`;
+    const rms = key => Math.sqrt(points.reduce((s, p) => s + (p[key] - p.goal) ** 2, 0) / points.length);
+    document.getElementById('fitRange').textContent =
+      `${points.length} 个测点 · ${first}–${last} Hz · 相对电平 (dB)`;
+    document.getElementById('fitError').textContent =
+      `预计均方根偏差 ${rms('before').toFixed(1)} → ${rms('after').toFixed(1)} dB`;
+  }
+
+  function refreshConfirmLabel() {
+    const apply = applyOnSave.checked;
+    confirmTuning.textContent = mode.value === 'overwriteCalibration' ? (apply ? '覆盖并应用…' : '确认覆盖…')
+      : mode.value === 'saveCalibration' ? (apply ? '保存并应用' : '仅保存') : '确认应用';
+  }
+
+  function defaultName(profileName = pendingReview?.fit?.name) {
+    if (!profileName) return '';
+    const base = (pendingReview?.fit?.desktop ? '桌面测麦 · ' : '测麦 · ') + profileName;
+    let name = base;
+    for (let i = 2; appState.presets.some(p => p.name === name); i++) name = base + ' ' + i;
+    return name;
+  }
+
+  function refreshSaveOptions() {
+    const overwrite = mode.value === 'overwriteCalibration';
+    const save = mode.value === 'saveCalibration';
+    document.getElementById('targetField').classList.toggle('hidden', !overwrite);
+    document.getElementById('nameField').classList.toggle('hidden', !(save || overwrite));
+    document.getElementById('applyField').classList.toggle('hidden', !(save || overwrite));
+    const chosen = appState.presets.find(p => p.id === target.value);
+    suggestedName = save ? defaultName() : '';
+    tuningName.value = overwrite ? (chosen?.name || '') : suggestedName;
+    refreshConfirmLabel();
+    reviewError('');
+  }
+
+  function updatePresetTargets() {
+    const selected = target.value;
+    target.replaceChildren(...appState.presets.map(p => new Option(p.name, p.id)));
+    target.value = appState.presets.some(p => p.id === selected) ? selected : appState.activePresetId;
+  }
+
+  function selectFit(id) {
+    if (!reviewSession || submitting) return;
+    if (measurementKey !== reviewKey()) return reviewError('调音参数已变化，请重新测量。');
+    const { config, status, rate, base } = reviewSession;
+    let review;
+    try {
+      review = id ? RoomTuning.recommend(config, status, id, rate) : base;
+    } catch (error) {
+      return reviewError(error.message);
+    }
+    pendingReview = review;
+    reviewError('');
+    tuningSaved.classList.add('hidden');
+    for (const button of fitProfiles.children) {
+      const active = button.value === id;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+    }
+    document.getElementById('fitPreview').classList.toggle('hidden', !review.fit);
+    if (review.fit) drawFit(review.fit);
+    const changes = review.rows.filter(r => r.before !== r.after).length;
+    document.getElementById('tuningSummary').textContent = changes
+      ? `${changes} 项调整 · 整体音量保持不变` : '当前参数已符合建议，可另存为预设';
+    document.getElementById('tuningRows').innerHTML = review.rows.map(r =>
+      `<tr class="${r.before === r.after ? 'unchanged' : ''}"><th>${escapeHtml(r.label)}</th>` +
+      `<td>${escapeHtml(r.before)}</td><td>${escapeHtml(r.after)}</td><td>${escapeHtml(r.reason)}</td></tr>`
+    ).join('');
+    document.getElementById('tuningNotes').textContent = review.notes.join(' ');
+    if (mode.value === 'saveCalibration' && tuningName.value === suggestedName) {
+      suggestedName = defaultName();
+      tuningName.value = suggestedName;
+    }
+  }
+
+  function renderReview(status) {
+    const config = JSON.parse(JSON.stringify(appState.config));
+    const base = RoomTuning.recommend(config, status, '', telemetry.sampleRate);
+    reviewSession = { config, status, rate: telemetry.sampleRate, base };
+    document.getElementById('tuningTitle').textContent = status.measurement ? '本地调音建议' : '延迟建议';
+    document.getElementById('fitChoices').classList.toggle('hidden', !base.canFit);
+    batchTuning.classList.toggle('hidden', !base.canFit);
+    fitProfiles.replaceChildren();
+    if (base.canFit) {
+      for (const [id, profile] of Object.entries({ ...RoomTuning.targets, '': { name: '基础校准' } })) {
+        const button = document.createElement('button');
+        button.className = 'preset-chip';
+        button.value = id;
+        button.textContent = profile.name;
+        button.addEventListener('click', () => selectFit(id));
+        fitProfiles.appendChild(button);
+      }
+    }
+    selectFit(base.canFit ? 'harman' : '');
+    document.getElementById('tuningDetails').open = !pendingReview.fit;
+    updatePresetTargets();
+    target.value = appState.activePresetId;
+    mode.value = pendingReview.fit ? 'saveCalibration' : 'applyCalibration';
+    discardTuning.textContent = '取消';
+    applyOnSave.checked = false;
+    refreshSaveOptions();
+    tuningPanel.classList.remove('hidden');
+    calBanner.classList.add('hidden');
+    tuningPanel.scrollIntoView({ block: 'nearest' });
+  }
+
+  applyOnSave.addEventListener('change', refreshConfirmLabel);
+  mode.addEventListener('change', refreshSaveOptions);
+  target.addEventListener('change', refreshSaveOptions);
+  discardTuning.addEventListener('click', dismissReview);
+
+  const batchTuning = document.getElementById('batchTuning');
+  let batchCount = 0;
+
+  function setSubmitting(value) {
+    submitting = value;
+    for (const el of [confirmTuning, batchTuning, discardTuning, quickDelayBtn, roomMeasureBtn, reuseMeasureBtn,
+      mode, target, tuningName, applyOnSave, ...fitProfiles.children]) el.disabled = value;
+  }
+
+  batchTuning.addEventListener('click', () => {
+    if (!reviewSession?.base.canFit || submitting) return;
+    const choices = Object.entries(RoomTuning.targets).map(([id, profile]) =>
+      `<div class="batch-choice">
+        <label><input type="checkbox" checked value="${id}"> ${escapeHtml(profile.name)}</label>
+        <input type="text" maxlength="60" aria-label="${escapeAttr(profile.name)}预设名称"
+          value="${escapeAttr(defaultName(profile.name))}">
+      </div>`).join('');
+    openModal('批量添加测麦预设',
+      `<div class="batch-intro"><span>用本次测量分别拟合。只新增，不切换播放。</span>
+        <label><input id="batchAll" type="checkbox" checked> 全选</label></div>
+       ${choices}<p id="batchError" role="alert"></p>`, () => {
+        const error = document.getElementById('batchError');
+        if (!pendingReview || !telemetry.running || measurementKey !== reviewKey()) {
+          error.textContent = '设备或调音参数已改变，请重新测量。';
+          return false;
+        }
+        const selections = rows.filter(row => row.children[0].firstElementChild.checked)
+          .map(row => ({ id: row.children[0].firstElementChild.value, name: row.children[1].value.trim() }));
+        if (selections.some(s => appState.presets.some(p => p.name === s.name))) {
+          error.textContent = '已有同名预设，请改名后再添加。';
+          return false;
+        }
+        const { config, status, rate } = reviewSession;
+        let presets;
+        try {
+          presets = RoomTuning.batchPresets(config, status, rate, selections);
+        } catch (err) {
+          error.textContent = err.message;
+          return false;
+        }
+        batchCount = presets.length;
+        setSubmitting(true);
+        if (!Bridge.send('saveCalibrationBatch', { deviceUids: config.deviceUids, presets }))
+          window.__onAudioSplitTuningResult('未连接音频引擎。');
+        return true;
+      }, '添加所选预设');
+    const rows = [...modalBody.querySelectorAll('.batch-choice')];
+    const all = document.getElementById('batchAll');
+    const refresh = () => {
+      let count = 0;
+      for (const row of rows) {
+        const checked = row.children[0].firstElementChild.checked;
+        row.children[1].disabled = !checked;
+        if (checked) count++;
+      }
+      all.checked = count === rows.length;
+      all.indeterminate = count > 0 && count < rows.length;
+      modalConfirmBtn.textContent = `添加 ${count} 套预设`;
+    };
+    all.addEventListener('change', () => {
+      for (const row of rows) row.children[0].firstElementChild.checked = all.checked;
+      refresh();
+    });
+    for (const row of rows) row.addEventListener('change', refresh);
+    refresh();
+  });
+
+  function commitReview() {
+    if (!pendingReview || submitting) return;
+    if (!telemetry.running || measurementKey !== reviewKey()) {
+      reviewError('音箱、预设或调音参数已有变化。请重新测量，避免覆盖刚才的修改。');
+      return;
+    }
+    const action = mode.value;
+    const name = tuningName.value.trim();
+    const id = action === 'overwriteCalibration' ? target.value : '';
+    if (action !== 'applyCalibration' && !name) {
+      reviewError('请填写预设名称。');
+      tuningName.focus();
+      return;
+    }
+    if (action !== 'applyCalibration' && appState.presets.some(p => p.id !== id && p.name === name)) {
+      reviewError('已有同名预设，请更名或选择覆盖对应的预设。');
+      return;
+    }
+    const submit = () => {
+      if (!pendingReview || measurementKey !== reviewKey()) {
+        reviewError('调音参数已变化，请重新测量。');
+        return;
+      }
+      const { linkedFreqHz, linkCrossover, channels, deviceUids } = pendingReview.config;
+      const description = pendingReview.fit
+        ? RoomTuning.fitDescription(pendingReview.fit, channels)
+        : '本地测麦 · ' + pendingReview.rows.map(r => r.label + ' ' + r.after).join(' · ');
+      const command = action !== 'applyCalibration' && !applyOnSave.checked ? action + 'Only' : action;
+      setSubmitting(true);
+      if (!Bridge.send(command, { id, name, description, linkedFreqHz, linkCrossover, channels, deviceUids })) {
+        window.__onAudioSplitTuningResult('未连接音频引擎。');
+      }
+    };
+    if (action === 'overwriteCalibration') {
+      const previous = appState.presets.find(p => p.id === id);
+      if (!previous) return reviewError('请选择要覆盖的预设。');
+      openModal('确认覆盖预设', `<p>将用当前调音建议替换「${escapeHtml(previous.name)}」，` +
+        `并以「${escapeHtml(name)}」保存。原版会保留在「我的预设」中，名称后加「覆盖前」。</p>`, submit, applyOnSave.checked ? '确认覆盖并应用' : '确认覆盖');
+    } else submit();
+  }
+  confirmTuning.addEventListener('click', commitReview);
+
+  window.__onAudioSplitTuningResult = error => {
+    setSubmitting(false);
+    const added = batchCount;
+    batchCount = 0;
+    if (error) return reviewError(error);
+    reviewError('');
+    if (added || (mode.value !== 'applyCalibration' && !applyOnSave.checked)) {
+      const name = tuningName.value.trim();
+      tuningSaved.textContent = added ? `已添加 ${added} 套预设到「我的预设」，当前播放参数未变。` :
+        `「${name}」已保存，当前播放参数未变。` +
+        (pendingReview?.canFit ? '可切换目标继续保存。' : '');
+      tuningSaved.classList.remove('hidden');
+      updatePresetTargets();
+      if (mode.value === 'saveCalibration') {
+        suggestedName = defaultName();
+        tuningName.value = suggestedName;
+      }
+      discardTuning.textContent = '完成';
+      return;
+    }
+    dismissReview();
+    calBannerText.textContent = mode.value === 'applyCalibration'
+      ? '已应用推荐参数，预设库未改动。'
+      : `已${mode.value === 'overwriteCalibration' ? '覆盖' : '保存'}并应用「${tuningName.value.trim()}」。`;
+    calBanner.classList.remove('hidden');
+  };
 
   let lastNonZeroMasterDb = 0;
   masterGainSlider.addEventListener('input', () => {
@@ -1156,34 +1498,45 @@
   refreshDevicesBtn.addEventListener('click', () => Bridge.send('refreshDevices'));
 
   // Preset actions
-  document.getElementById('saveNewPresetBtn').addEventListener('click', () => {
+  function editPreset(existing) {
     openModal(
-      '另存为新预设',
+      existing ? `覆盖「${existing.name}」` : '另存为新预设',
       `<div class="modal-field">
-         <label>预设名称</label>
-         <input type="text" id="newPresetName" placeholder="例如：深夜轻低音 / 电影震撼低音炮" />
+         <label for="newPresetName">预设名称</label>
+         <input type="text" id="newPresetName" maxlength="60" placeholder="例如：深夜轻低音 / 电影震撼低音炮" />
        </div>
        <div class="modal-field">
-         <label>备注说明（可选）</label>
+         <label for="newPresetDesc">备注说明（可选）</label>
          <input type="text" id="newPresetDesc" placeholder="描述两个音箱的频段分工..." />
-       </div>`,
+       </div>
+       ${existing ? '<p>原版会保留在「我的预设」中，名称后加「覆盖前」。</p>' : ''}
+       <p id="presetNameError" role="alert"></p>`,
       () => {
         const name = document.getElementById('newPresetName').value.trim();
-        const desc = document.getElementById('newPresetDesc').value.trim();
-        if (!name) return false;
-        Bridge.send('savePreset', { name, description: desc, overwriteCurrent: false });
+        const description = document.getElementById('newPresetDesc').value.trim();
+        if (!name || appState.presets.some(p => p.id !== existing?.id && p.name === name)) {
+          document.getElementById('presetNameError').textContent = name ? '已有同名预设，请更换名称。' : '请填写预设名称。';
+          return false;
+        }
+        Bridge.send('savePreset', { id: existing?.id || '', name, description, overwriteCurrent: !!existing });
         return true;
       },
-      '保存预设'
+      existing ? '确认覆盖' : '保存预设'
     );
-    setTimeout(() => document.getElementById('newPresetName')?.focus(), 50);
+    const input = document.getElementById('newPresetName');
+    input.value = existing?.name || '';
+    document.getElementById('newPresetDesc').value = existing?.description || '';
+    input.focus();
+    input.select();
+  }
+
+  document.getElementById('saveNewPresetBtn').addEventListener('click', () => {
+    if (appState) editPreset(null);
   });
 
   document.getElementById('updatePresetBtn').addEventListener('click', () => {
-    if (!appState) return;
-    const cur = appState.presets.find((p) => p.id === appState.activePresetId);
-    if (!cur) return;
-    Bridge.send('savePreset', { id: cur.id, name: cur.name, description: cur.description, overwriteCurrent: true });
+    const current = appState?.presets.find(p => p.id === appState.activePresetId);
+    if (current) editPreset(current);
   });
 
   document.getElementById('deletePresetBtn').addEventListener('click', () => {
@@ -1311,41 +1664,21 @@
     }
   };
 
-  window.__onAudioSplitCalibration = (status) => {
-    if (!calBanner) return;
-    calBanner.classList.remove('hidden');
+  window.__onAudioSplitCalibration = status => {
+    calBanner.classList.remove('hidden', 'cal-info', 'cal-ok', 'cal-err');
     calBannerText.textContent = status.message || '';
     calBannerPct.textContent = (status.percent ?? 0) + '%';
-    if (quickDelayBtn) {
-      quickDelayBtn.disabled = !!status.running;
-      quickDelayBtn.textContent = status.running ? '⚡ 对齐中...' : '⚡ 2秒对延迟';
-    }
-    if (roomMeasureBtn) {
-      roomMeasureBtn.disabled = !!status.running;
-      roomMeasureBtn.textContent = status.running ? '🎙 测量中...' : '🎙 完整测麦';
-    }
-    calBanner.classList.remove('cal-info', 'cal-ok', 'cal-err');
-    if (status.done && !status.ok) {
-      calBanner.classList.add('cal-err');
-      if (applyCalDelayBtn) applyCalDelayBtn.classList.add('hidden');
-    } else if (status.done && status.ok) {
+    reuseMeasureBtn.disabled = quickDelayBtn.disabled = roomMeasureBtn.disabled = !!status.running;
+    if (!status.done) return calBanner.classList.add('cal-info');
+    if (!status.ok) return calBanner.classList.add('cal-err');
+    try {
+      if (!measurementKey || measurementKey !== reviewKey())
+        throw new Error('测量期间设备或参数发生变化，请重新测量。');
+      renderReview(status);
       calBanner.classList.add('cal-ok');
-      if (typeof status.recommendedDelayA === 'number' && typeof status.recommendedDelayB === 'number') {
-        lastMeasuredDelay = { a: status.recommendedDelayA, b: status.recommendedDelayB };
-        if (status.autoApply && appState) {
-          appState.config.channels[0].delayMs = Math.round(status.recommendedDelayA * 10) / 10;
-          appState.config.channels[1].delayMs = Math.round(status.recommendedDelayB * 10) / 10;
-          renderChannels();
-          pushConfig(true);
-          if (applyCalDelayBtn) applyCalDelayBtn.classList.add('hidden');
-        } else if (applyCalDelayBtn) {
-          applyCalDelayBtn.textContent = `一键应用 (${status.recommendedDelayB > 0 ? '通道 B ' + status.recommendedDelayB.toFixed(1) : '通道 A ' + status.recommendedDelayA.toFixed(1)} ms)`;
-          applyCalDelayBtn.classList.remove('hidden');
-        }
-      }
-    } else {
-      calBanner.classList.add('cal-info');
-      if (applyCalDelayBtn) applyCalDelayBtn.classList.add('hidden');
+    } catch (error) {
+      calBannerText.textContent = error.message;
+      calBanner.classList.add('cal-err');
     }
   };
 

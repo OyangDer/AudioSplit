@@ -16,10 +16,28 @@ bool containsCaseInsensitive(const std::string& haystack, const std::string& nee
     return h.find(n) != std::string::npos;
 }
 
-std::string makeUniquePresetId() {
+std::string makeUniquePresetId(const std::vector<Preset>& presets) {
     auto now = std::chrono::system_clock::now().time_since_epoch();
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
-    return "custom_" + std::to_string(ms);
+    std::string id;
+    do {
+        id = "custom_" + std::to_string(ms++);
+    } while (std::any_of(presets.begin(), presets.end(), [&](const Preset& p) { return p.id == id; }));
+    return id;
+}
+
+// Keep the previous version selectable even when the target is a built-in.
+void replaceWithBackup(std::vector<Preset>& library, Preset& target, Preset replacement) {
+    Preset backup = std::move(target);
+    target = std::move(replacement);
+    backup.builtin = false;
+    backup.id = makeUniquePresetId(library);
+    const auto base = backup.name + "（覆盖前）";
+    backup.name = base;
+    int num = 2;
+    while (std::any_of(library.begin(), library.end(), [&](const Preset& p) { return p.name == backup.name; }))
+        backup.name = base + " " + std::to_string(num++);
+    library.push_back(std::move(backup));
 }
 
 } // namespace
@@ -190,12 +208,105 @@ void AppController::stopEngine() {
     }
 }
 
+bool AppController::canMeasure(std::array<std::string, 2>* devices) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (devices) *devices = state_.config.deviceUids;
+    return backend_ && backend_->isRoutingTo(state_.config.deviceUids);
+}
+
+std::string AppController::confirmCalibration(const std::string& action, const std::string& payloadJson) {
+    if (action == "saveCalibrationBatch") {
+        std::array<std::string, 2> devices;
+        std::vector<Preset> batch;
+        if (!PresetStore::parseCalibrationBatch(payloadJson, devices, batch)) return "批量预设数据不完整";
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!backend_ || devices != state_.config.deviceUids || !backend_->isRoutingTo(devices))
+                return "输出设备或播放状态已变更，请重新测量";
+            AppState next = state_;
+            for (auto& p : batch) {
+                for (const auto& saved : next.presets) {
+                    if (saved.name == p.name) return "预设名称重复，请更名后重试";
+                }
+                p.id = makeUniquePresetId(next.presets);
+                next.presets.push_back(std::move(p));
+            }
+            if (!stateFilePath_.empty() && !PresetStore::saveToFile(stateFilePath_, next))
+                return "批量保存失败，原预设库保持不变";
+            state_.presets = std::move(next.presets);
+        }
+        emitSnapshot();
+        return {};
+    }
+    const bool saveOnly = action == "saveCalibrationOnly" || action == "overwriteCalibrationOnly";
+    const bool create = action == "saveCalibration" || action == "saveCalibrationOnly";
+    const bool overwrite = action == "overwriteCalibration" || action == "overwriteCalibrationOnly";
+    if (!create && !overwrite && action != "applyCalibration") return "未知的测麦操作";
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        RoutingConfig proposed = state_.config;
+        proposed.deviceUids = {};
+        for (auto& channel : proposed.channels) channel.id.clear();
+        if (!PresetStore::parseRoutingConfig(payloadJson, proposed) ||
+            proposed.channels[0].id.empty() || proposed.channels[1].id.empty() ||
+            proposed.channels[0].delayMs > 150 || proposed.channels[1].delayMs > 150)
+            return "调音建议无效，请重新测量";
+        if (proposed.deviceUids != state_.config.deviceUids || !backend_ || !backend_->isRoutingTo(proposed.deviceUids))
+            return "输出设备或播放状态已变更，请重新测量";
+
+        AppState next = state_;
+        // Only commit measured fields. Volume, device controls and playback mode
+        // may have changed independently while the user was reviewing the results.
+        next.config.linkedFreqHz = proposed.linkedFreqHz;
+        for (size_t i = 0; i < 2; ++i) {
+            auto& dst = next.config.channels[i];
+            const auto& src = proposed.channels[i];
+            dst.delayMs = src.delayMs;
+            dst.phaseInvert = src.phaseInvert;
+            dst.gainDb = src.gainDb;
+            dst.eq = src.eq;
+            dst.hpf.freqHz = src.hpf.freqHz;
+            dst.lpf.freqHz = src.lpf.freqHz;
+        }
+        if (create || overwrite) {
+            Preset p;
+            if (!PresetStore::parsePreset(payloadJson, p) ||
+                p.name.find_first_not_of(" \n\t\r") == std::string::npos) return "请填写预设名称";
+            const auto target = std::find_if(next.presets.begin(), next.presets.end(),
+                [&](const Preset& item) { return item.id == p.id; });
+            if (overwrite && (p.id.empty() || target == next.presets.end()))
+                return "要覆盖的预设已不存在，请重新选择";
+            for (const auto& item : next.presets) {
+                if (item.name == p.name && (create || item.id != p.id))
+                    return "名称已被使用，请更名或选择覆盖对应的预设";
+            }
+            p.id = create ? makeUniquePresetId(next.presets) : target->id;
+            p.builtin = overwrite && target->builtin;
+            p.recallDelay = true;
+            p.channels = next.config.channels;
+            p.linkCrossover = next.config.linkCrossover;
+            p.linkedFreqHz = next.config.linkedFreqHz;
+            if (saveOnly) next.config = state_.config;
+            else next.activePresetId = p.id;
+            if (create) next.presets.push_back(std::move(p));
+            else replaceWithBackup(next.presets, *target, std::move(p));
+        }
+        if (!stateFilePath_.empty() && !PresetStore::saveToFile(stateFilePath_, next))
+            return "无法保存调音设置，原参数保持不变";
+        state_ = std::move(next);
+        if (!saveOnly) engine_.updateConfig(state_.config);
+    }
+    emitSnapshot();
+    return {};
+}
+
 void AppController::applyPresetById(const std::string& presetId) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (const auto& p : state_.presets) {
             if (p.id == presetId) {
-                // Always preserve calibrated hardware speaker delays across preset switches (delay is physical, not EQ).
+                // Generic presets keep physical delays. Explicit measurement presets recall their own.
                 const double prevDelayA = state_.config.channels[0].delayMs;
                 const double prevDelayB = state_.config.channels[1].delayMs;
                 state_.activePresetId = p.id;
@@ -204,7 +315,7 @@ void AppController::applyPresetById(const std::string& presetId) {
                 state_.config.linkCrossover = p.linkCrossover;
                 state_.config.linkedFreqHz = p.linkedFreqHz;
                 state_.config.channels = p.channels;
-                if (prevDelayA > 0.05 || prevDelayB > 0.05) {
+                if (!p.recallDelay && (prevDelayA > 0.05 || prevDelayB > 0.05)) {
                     state_.config.channels[0].delayMs = prevDelayA;
                     state_.config.channels[1].delayMs = prevDelayB;
                 }
@@ -430,15 +541,19 @@ void AppController::handleUIMessage(const std::string& action, const std::string
             if (overwrite && !id.empty()) {
                 for (auto& p : state_.presets) {
                     if (p.id == id) {
-                        p.linkCrossover = state_.config.linkCrossover;
-                        p.linkedFreqHz = state_.config.linkedFreqHz;
-                        p.channels = state_.config.channels;
+                        Preset replacement = p;
+                        if (!name.empty()) replacement.name = name;
+                        replacement.description = desc;
+                        replacement.linkCrossover = state_.config.linkCrossover;
+                        replacement.linkedFreqHz = state_.config.linkedFreqHz;
+                        replacement.channels = state_.config.channels;
+                        replaceWithBackup(state_.presets, p, std::move(replacement));
                         break;
                     }
                 }
             } else if (!name.empty()) {
                 Preset p;
-                p.id = makeUniquePresetId();
+                p.id = makeUniquePresetId(state_.presets);
                 p.name = name;
                 p.description = desc;
                 p.builtin = false;
@@ -483,7 +598,7 @@ void AppController::handleUIMessage(const std::string& action, const std::string
                 return p.id == imported.id;
             });
             if (imported.id.empty() || exists) {
-                imported.id = makeUniquePresetId();
+                imported.id = makeUniquePresetId(state_.presets);
             }
             state_.activePresetId = imported.id;
             state_.config.linkCrossover = imported.linkCrossover;

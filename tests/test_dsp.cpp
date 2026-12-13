@@ -141,6 +141,31 @@ void testCaptureClockDrift() {
     std::cout << "[Capture] 192/512 frames, clock drift, rate conversion and reset passed.\n";
 }
 
+void testLinkedLimiter() {
+    DSPEngine engine;
+    engine.prepare(48000);
+    RoutingConfig config;
+    config.channels[0].gainDb = 6;
+    engine.updateConfig(config);
+    constexpr size_t n = 512;
+    float left[n], right[n], al[n], ar[n], bl[n], br[n];
+    std::fill_n(left, n, 0.1f);
+    std::fill_n(right, n, -0.05f);
+    auto process = [&] { engine.process(left, right, al, ar, bl, br, n); };
+    for (int i = 0; i < 20; ++i) process();
+    assert(std::abs(al[0] - 0.199526f) < 0.0001f);
+    left[10] = 1;
+    process();
+    assert(std::abs(al[10] - 0.97f) < 1e-5f);
+    assert(std::abs(bl[10] * 1.99526f - al[10]) < 1e-4f);
+    assert(std::abs(ar[10] + al[10] * 0.05f) < 1e-5f);
+    assert(bl[11] < 0.06f);
+    left[10] = 0.1f;
+    for (int i = 0; i < 70; ++i) process();
+    assert(std::abs(bl[0] - 0.1f) < 1e-4f);
+    std::cout << "[Limiter] Unity below threshold, linked peak and release passed.\n";
+}
+
 void testPresetJsonRoundTrip() {
     AppState orig = PresetStore::createDefaultState();
     orig.config.deviceUids = {"USB-DAC-A", "BuiltIn-3.5mm"};
@@ -177,6 +202,7 @@ int main() {
     testCaptureClockDrift();
     testSubwooferCrossover();
     testTweeterSplitPreset();
+    testLinkedLimiter();
     testPresetJsonRoundTrip();
     std::cout << "ALL DSP & PRESET TESTS PASSED.\n";
     return 0;

@@ -7,9 +7,10 @@
 namespace audiosplit {
 
 // Runs acoustic measurement using macOS built-in microphone and DSPEngine's CalibrationOverride.
-// If quickDelayOnly is true, only measures arrival delay (~2.5s) and triggers autoApply in status JSON.
+// If quickDelayOnly is true, returns delay suggestions only. Full results include the measured response arrays.
 void runMacOSRoomMeasurement(DSPEngine* engine,
                              const std::string& outputJsonPath,
+                             std::array<std::string, 2> devices,
                              bool quickDelayOnly,
                              std::function<void(const std::string& statusJson)> progressCb);
 

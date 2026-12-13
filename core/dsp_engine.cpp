@@ -46,6 +46,7 @@ void DSPEngine::prepare(double sampleRate) {
 }
 
 void DSPEngine::reset() {
+    limiterGain_ = 1.0;
     for (auto& ch : channels_) {
         ch.hpfL.reset();
         ch.hpfR.reset();
@@ -188,15 +189,6 @@ float DSPEngine::linearToDb(float v) {
     return std::clamp(20.0f * std::log10(v), -90.0f, 6.0f);
 }
 
-float DSPEngine::softLimit(float x) {
-    constexpr float thresh = 0.85f;
-    const float ax = std::abs(x);
-    if (ax <= thresh) return x;
-    const float excess = (ax - thresh) / (1.0f - thresh);
-    const float limited = thresh + (1.0f - thresh) * std::tanh(excess);
-    return (x >= 0.0f) ? limited : -limited;
-}
-
 void DSPEngine::process(const float* inL,
                         const float* inR,
                         float* outL0,
@@ -278,6 +270,7 @@ void DSPEngine::process(const float* inL,
 
     // Smoothing coefficients (~8-25 ms time constant)
     const double gainAlpha = 1.0 - std::exp(-1.0 / (0.008 * sampleRate_));
+    const double releaseAlpha = 1.0 - std::exp(-1.0 / (0.080 * sampleRate_));
     const double delayAlpha = 1.0 - std::exp(-1.0 / (0.025 * sampleRate_));
 
     std::array<double, 2> targetChGain{};
@@ -320,6 +313,8 @@ void DSPEngine::process(const float* inL,
         inPkL = std::max(inPkL, std::abs(srcL));
         inPkR = std::max(inPkR, std::abs(srcR));
 
+        double sampleL[2], sampleR[2];
+        double peak = 0;
         for (size_t c = 0; c < 2; ++c) {
             auto& st = channels_[c];
             const auto& cfg = activeConfig_.channels[c];
@@ -363,8 +358,19 @@ void DSPEngine::process(const float* inL,
             const float delayedL = st.delayL.process(static_cast<float>(xL), st.currentDelaySamples);
             const float delayedR = st.delayR.process(static_cast<float>(xR), st.currentDelaySamples);
 
-            const float yL = softLimit(static_cast<float>(delayedL * st.currentGain * currentMasterGain_));
-            const float yR = softLimit(static_cast<float>(delayedR * st.currentGain * currentMasterGain_));
+            sampleL[c] = delayedL * st.currentGain * currentMasterGain_;
+            sampleR[c] = delayedR * st.currentGain * currentMasterGain_;
+            peak = std::max({peak, std::abs(sampleL[c]), std::abs(sampleR[c])});
+        }
+
+        // One gain for both speakers and stereo sides preserves the crossover
+        // balance. Instant attack, 80 ms release, no extra delay or makeup gain.
+        constexpr double ceiling = 0.97;
+        limiterGain_ += (1.0 - limiterGain_) * releaseAlpha;
+        if (peak * limiterGain_ > ceiling) limiterGain_ = ceiling / peak;
+        for (size_t c = 0; c < 2; ++c) {
+            const float yL = static_cast<float>(sampleL[c] * limiterGain_);
+            const float yR = static_cast<float>(sampleR[c] * limiterGain_);
 
             if (outL[c]) outL[c][n] = yL;
             if (outR[c]) outR[c][n] = yR;

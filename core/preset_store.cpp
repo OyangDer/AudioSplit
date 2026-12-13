@@ -336,6 +336,7 @@ std::string serializePreset(const Preset& p) {
         << ",\"name\":\"" << PresetStore::escapeJsonString(p.name) << "\""
         << ",\"description\":\"" << PresetStore::escapeJsonString(p.description) << "\""
         << ",\"builtin\":" << (p.builtin ? "true" : "false")
+        << ",\"recallDelay\":" << (p.recallDelay ? "true" : "false")
         << ",\"linkCrossover\":" << (p.linkCrossover ? "true" : "false")
         << ",\"linkedFreqHz\":" << fmtNum(p.linkedFreqHz)
         << ",\"channels\":[" << serializeChannel(p.channels[0]) << "," << serializeChannel(p.channels[1]) << "]"
@@ -412,6 +413,7 @@ void readPresetFromJson(const JsonValue& j, Preset& p) {
     if (auto* v = j.get("name")) p.name = v->asString(p.name);
     if (auto* v = j.get("description")) p.description = v->asString(p.description);
     if (auto* v = j.get("builtin")) p.builtin = v->asBool(false);
+    if (auto* v = j.get("recallDelay")) p.recallDelay = v->asBool(false);
     if (auto* v = j.get("linkCrossover")) p.linkCrossover = v->asBool(false);
     if (auto* v = j.get("linkedFreqHz")) p.linkedFreqHz = std::clamp(v->asDouble(90.0), 20.0, 20000.0);
     if (auto* arr = j.get("channels"); arr && arr->isArray()) {
@@ -850,6 +852,32 @@ bool PresetStore::parseRoutingConfig(const std::string& json, RoutingConfig& inO
     return true;
 }
 
+bool PresetStore::parseCalibrationBatch(const std::string& json, std::array<std::string, 2>& devices,
+                                        std::vector<Preset>& presets) {
+    JsonValue root;
+    if (!JsonParser(json).parse(root) || !root.isObject()) return false;
+    const auto* items = root.get("presets");
+    if (!items || !items->isArray()) return false;
+    const auto& entries = std::get<JsonArray>(items->data);
+    if (entries.empty() || entries.size() > 6) return false;
+    RoutingConfig route;
+    readRoutingFromJson(root, route);
+    devices = route.deviceUids;
+    presets.clear();
+    for (const auto& entry : entries) {
+        if (!entry.isObject()) return false;
+        Preset p;
+        readPresetFromJson(entry, p);
+        if (p.name.find_first_not_of(" \t\n\r") == std::string::npos ||
+            p.channels[0].id.empty() || p.channels[1].id.empty() ||
+            p.channels[0].delayMs > 150 || p.channels[1].delayMs > 150) return false;
+        p.builtin = false;
+        p.recallDelay = true;
+        presets.push_back(std::move(p));
+    }
+    return true;
+}
+
 bool PresetStore::parsePreset(const std::string& json, Preset& outPreset) {
     JsonValue root;
     if (!JsonParser(json).parse(root) || !root.isObject()) return false;
@@ -883,9 +911,12 @@ bool PresetStore::parseAppState(const std::string& json, AppState& outState) {
                 loaded.push_back(std::move(p));
             }
         }
-        if (!loaded.empty()) {
-            st.presets = std::move(loaded);
+        // Saved entries win by ID, including renamed or recalibrated built-ins.
+        for (auto& preset : st.presets) {
+            if (std::none_of(loaded.begin(), loaded.end(), [&](const Preset& p) { return p.id == preset.id; }))
+                loaded.push_back(std::move(preset));
         }
+        st.presets = std::move(loaded);
     }
 
     outState = std::move(st);
@@ -901,9 +932,22 @@ bool PresetStore::loadFromFile(const std::string& path, AppState& outState) {
 }
 
 bool PresetStore::saveToFile(const std::string& path, const AppState& state) {
-    std::ofstream ofs(path, std::ios::trunc);
+    // On POSIX replace the old file only after the new preset library is complete.
+#ifdef _WIN32
+    const auto& destination = path;
+#else
+    const auto destination = path + ".tmp";
+#endif
+    std::ofstream ofs(destination, std::ios::trunc);
     if (!ofs.is_open()) return false;
     ofs << serializeAppState(state);
+    ofs.close();
+#ifndef _WIN32
+    if (!ofs.good() || std::rename(destination.c_str(), path.c_str()) != 0) {
+        std::remove(destination.c_str());
+        return false;
+    }
+#endif
     return ofs.good();
 }
 

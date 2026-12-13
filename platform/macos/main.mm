@@ -259,6 +259,26 @@ static std::string ensureStateFilePath() {
     }
 
     std::string actionStr([action UTF8String]);
+    if (actionStr == "saveCalibrationBatch" || actionStr == "applyCalibration" || actionStr == "saveCalibration" || actionStr == "overwriteCalibration" ||
+        actionStr == "saveCalibrationOnly" || actionStr == "overwriteCalibrationOnly") {
+        auto error = _controller->confirmCalibration(actionStr, payloadJson);
+        auto escaped = audiosplit::PresetStore::escapeJsonString(error);
+        [self evalJS:[NSString stringWithFormat:@"window.__onAudioSplitTuningResult(\"%s\");", escaped.c_str()]];
+        return;
+    }
+    if (actionStr == "readRoomReport") {
+        const auto path = ensureAppSupportFilePath(@"room_measurement.json");
+        NSString* file = [NSString stringWithUTF8String:path.c_str()];
+        NSDictionary* info = [[NSFileManager defaultManager] attributesOfItemAtPath:file error:nil];
+        NSData* data = info.fileSize <= 65536 ? [NSData dataWithContentsOfFile:file] : nil;
+        id report = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSData* json = [report isKindOfClass:NSDictionary.class]
+            ? [NSJSONSerialization dataWithJSONObject:report options:0 error:nil] : nil;
+        NSString* value = json ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : @"null";
+        [self evalJS:[NSString stringWithFormat:@"window.__onAudioSplitReport(%@, %.0f);",
+                      value, info.fileModificationDate.timeIntervalSince1970]];
+        return;
+    }
     if (actionStr == "startRoomMeasure" || actionStr == "startQuickDelay") {
         const bool quickOnly = (actionStr == "startQuickDelay");
         __weak AudioSplitAppDelegate* weakSelf = self;
@@ -268,8 +288,9 @@ static std::string ensureStateFilePath() {
             if (!strongSelf->_controller->isEngineRunning()) {
                 strongSelf->_controller->handleUIMessage("startEngine", "{}");
             }
-            if (!strongSelf->_controller->isRouting()) {
-                NSString* errJson = @"{\"running\":false,\"percent\":0,\"message\":\"请先启动分频并在系统声音中选择 AudioSplit 双音响\",\"done\":true,\"ok\":false}";
+            std::array<std::string, 2> devices;
+            if (!strongSelf->_controller->canMeasure(&devices)) {
+                NSString* errJson = @"{\"running\":false,\"percent\":0,\"message\":\"请确认 A、B 已连接到不同设备，重新启动分频并在系统声音中选择 AudioSplit 双音响\",\"done\":true,\"ok\":false}";
                 dispatch_async(dispatch_get_main_queue(), ^{
                     NSString* js = [NSString stringWithFormat:@"window.__onAudioSplitCalibration && window.__onAudioSplitCalibration(%@);", errJson];
                     [strongSelf.webView evaluateJavaScript:js completionHandler:nil];
@@ -277,7 +298,7 @@ static std::string ensureStateFilePath() {
                 return;
             }
             std::string reportPath = ensureAppSupportFilePath(@"room_measurement.json");
-            audiosplit::runMacOSRoomMeasurement(strongSelf->_controller->engine(), reportPath, quickOnly, [weakSelf](const std::string& statusJson) {
+            audiosplit::runMacOSRoomMeasurement(strongSelf->_controller->engine(), reportPath, devices, quickOnly, [weakSelf](const std::string& statusJson) {
                 NSString* nsJson = [NSString stringWithUTF8String:statusJson.c_str()];
                 if (!nsJson) return;
                 dispatch_async(dispatch_get_main_queue(), ^{
