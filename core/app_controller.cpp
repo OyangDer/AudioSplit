@@ -258,6 +258,14 @@ void AppController::setMasterGainDb(double db) {
     emitSnapshot();
 }
 
+bool AppController::syncOutput() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!backend_ || !backend_->syncMasterVolume(state_.config.masterGainDb)) return false;
+    engine_.updateConfig(state_.config);
+    persistState();
+    return true;
+}
+
 void AppController::pollTelemetry() {
     std::string payload;
     std::function<void(const std::string&)> emitter;

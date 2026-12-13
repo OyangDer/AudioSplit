@@ -1,4 +1,5 @@
 #import "macos_audio_backend.h"
+#include "driver/output.h"
 
 #import <CoreAudio/AudioHardwareTapping.h>
 #import <CoreAudio/CATapDescription.h>
@@ -119,6 +120,8 @@ MacOSAudioBackend::MacOSAudioBackend() {
     };
     if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr, deviceListListener, this) == noErr) {
         listenerInstalled_ = true;
+        addr.mSelector = kAudioHardwarePropertyDefaultOutputDevice;
+        AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr, deviceListListener, this);
     }
 }
 
@@ -130,6 +133,8 @@ MacOSAudioBackend::~MacOSAudioBackend() {
             kAudioObjectPropertyScopeGlobal,
             kAudioObjectPropertyElementMain
         };
+        AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &addr, deviceListListener, this);
+        addr.mSelector = kAudioHardwarePropertyDefaultOutputDevice;
         AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &addr, deviceListListener, this);
         listenerInstalled_ = false;
     }
@@ -145,20 +150,40 @@ void MacOSAudioBackend::setDevicesChangedCallback(std::function<void()> cb) {
 }
 
 void MacOSAudioBackend::notifyDevicesChanged() {
-    if (suppressDeviceListener_.load(std::memory_order_acquire)) {
-        return;
+    if (!suppressDeviceListener_.load()) devicesDirty_ = true;
+}
+
+// Serialize device notifications, automatic recovery, start and stop. Never
+// enqueue a callback that could outlive the controller during teardown.
+void MacOSAudioBackend::serviceDevices() {
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (dual_) {
+            if (dual_->online()) {
+                missedChecks_ = 0;
+            } else if (++missedChecks_ >= 3) {
+                statusMessage_ = "正在恢复双音响连接…";
+                if (dual_->available() && findDeviceByUID(activeA_) &&
+                    (activeB_.empty() || findDeviceByUID(activeB_))) {
+                    const bool direct = !routing_.load();
+                    const auto uidA = activeA_, uidB = activeB_;
+                    std::string error;
+                    for (int i = 0; i < 3; ++i) {
+                        if (startLocked(uidA, uidB, engine_, error, direct, true)) break;
+                        usleep(200000);
+                    }
+                    devicesDirty_ = true;
+                }
+            }
+        }
     }
+    if (!devicesDirty_.exchange(false)) return;
     std::function<void()> cb;
     {
         std::lock_guard<std::mutex> lock(cbMutex_);
         cb = devicesChangedCb_;
     }
-    if (cb) {
-        auto cbCopy = std::move(cb);
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            cbCopy();
-        });
-    }
+    if (cb) cb();
 }
 
 std::string MacOSAudioBackend::getDeviceStringProperty(AudioObjectID deviceID, AudioObjectPropertySelector sel) const {
@@ -253,7 +278,7 @@ std::string MacOSAudioBackend::getDeviceTransport(AudioObjectID deviceID) const 
 }
 
 AudioObjectID MacOSAudioBackend::findDeviceByUID(const std::string& uid) const {
-    if (uid.empty()) return kAudioObjectUnknown;
+    if (uid.empty() || uid.rfind("com.audiosplit.", 0) == 0) return kAudioObjectUnknown;
     AudioObjectPropertyAddress addr = {
         kAudioHardwarePropertyDevices,
         kAudioObjectPropertyScopeGlobal,
@@ -371,10 +396,16 @@ bool MacOSAudioBackend::start(const std::string& deviceUidA,
                               const std::string& deviceUidB,
                               DSPEngine* engine,
                               std::string& outError) {
-    stop();
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return startLocked(deviceUidA, deviceUidB, engine, outError, dual_ && !dual_->selected(), false);
+}
 
+bool MacOSAudioBackend::startLocked(const std::string& deviceUidA, const std::string& deviceUidB,
+                                    DSPEngine* engine, std::string& outError, bool keepDirect,
+                                    bool recovering) {
     @autoreleasepool {
-        std::lock_guard<std::mutex> lock(stateMutex_);
+        stopLocked();
+        missedChecks_ = 0;
         errorMessage_.clear();
 
         if (!engine) {
@@ -410,6 +441,16 @@ bool MacOSAudioBackend::start(const std::string& deviceUidA,
             return false;
         }
 
+        auto dual = std::make_unique<DualOutput>();
+        if (!dual->open(outError)) {
+            if (dual->installed() || recovering) {
+                if (!dual->installed()) outError = "双音响插件暂时不可用";
+                errorMessage_ = outError;
+                return false;
+            }
+            dual.reset(); // Existing driver-free installations retain the original global tap.
+        }
+
         // 1. Resolve our own Process Object ID so global tap excludes our own audio output.
         NSMutableArray<NSNumber*>* excludedProcesses = [NSMutableArray array];
         {
@@ -428,12 +469,16 @@ bool MacOSAudioBackend::start(const std::string& deviceUidA,
             }
         }
 
-        // 2. Create Process Tap (captures all other apps' system audio).
-        CATapDescription* tapDesc = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:excludedProcesses];
-        tapDesc.name = @"AudioSplit Global Tap";
+        // A device-stream tap can zero the prefix of every 192-frame block on
+        // this virtual clock. The stereo mixdown uses its own continuous timeline.
+        // Never mute physical outputs in dual mode: the virtual sink is silent,
+        // and the routing gate below discards the mix when a single output is selected.
+        CATapDescription* tapDesc = [[CATapDescription alloc]
+            initStereoGlobalTapButExcludeProcesses:excludedProcesses];
+        tapDesc.name = dual ? @"AudioSplit Dual Tap" : @"AudioSplit Global Tap";
         tapDesc.UUID = [NSUUID UUID];
         tapDesc.privateTap = YES;
-        tapDesc.muteBehavior = CATapMutedWhenTapped;
+        tapDesc.muteBehavior = dual ? CATapUnmuted : CATapMutedWhenTapped;
 
         if (@available(macOS 26.0, *)) {
             NSString* bundleId = [[NSBundle mainBundle] bundleIdentifier];
@@ -442,6 +487,10 @@ bool MacOSAudioBackend::start(const std::string& deviceUidA,
             }
         }
 
+        if (dual && excludedProcesses.count == 0) {
+            outError = errorMessage_ = "无法排除 AudioSplit 自身的输出，已停止分频以避免回授";
+            return false;
+        }
         AudioObjectID newTapID = kAudioObjectUnknown;
         OSStatus status = AudioHardwareCreateProcessTap(tapDesc, &newTapID);
         if (status != noErr || newTapID == kAudioObjectUnknown) {
@@ -480,7 +529,7 @@ bool MacOSAudioBackend::start(const std::string& deviceUidA,
             return false;
         }
 
-        // Match native 512-frame buffer across Tap, Device A, and Device B.
+        // Request 512 frames. Core Audio may choose a different size for the tap.
         {
             UInt32 desiredFrames = 512;
             AudioObjectPropertyAddress bufAddr = {
@@ -495,6 +544,14 @@ bool MacOSAudioBackend::start(const std::string& deviceUidA,
             }
         }
 
+        // Prefer a matching rate. CaptureReader also handles fixed-rate taps.
+        Float64 targetRate = getDeviceSampleRate(devA);
+        if (std::abs(getDeviceSampleRate(newTapAggID) - targetRate) > 1.0) {
+            AudioObjectPropertyAddress rate = {kAudioDevicePropertyNominalSampleRate,
+                                               kAudioObjectPropertyScopeGlobal, 0};
+            AudioObjectSetPropertyData(newTapAggID, &rate, 0, nullptr, sizeof(targetRate), &targetRate);
+        }
+
         engine_ = engine;
         sampleRateA_ = getDeviceSampleRate(devA);
         sampleRateB_ = sameDevice ? sampleRateA_ : getDeviceSampleRate(devB);
@@ -505,7 +562,9 @@ bool MacOSAudioBackend::start(const std::string& deviceUidA,
         tapRingL_.fill(0.0f);
         tapRingR_.fill(0.0f);
         tapWritePos_.store(0, std::memory_order_relaxed);
-        tapReadPos_ = 0;
+        captureReader_.reset();
+        wasRoutingA_ = false;
+        tapRatio_ = getDeviceSampleRate(newTapAggID) / sampleRateA_;
 
         ringBL_.fill(0.0f);
         ringBR_.fill(0.0f);
@@ -586,13 +645,28 @@ bool MacOSAudioBackend::start(const std::string& deviceUidA,
             return false;
         }
 
-        statusMessage_ = sameDevice ? "运行中（单设备混合输出）" : "运行中（三路完全隔离 · 硬件纳秒锁相）";
+        dual_ = std::move(dual);
+        if (dual_ && !keepDirect && !dual_->select()) {
+            stopLocked();
+            outError = errorMessage_ = "无法切换到 AudioSplit 双音响，请检查系统输出设置";
+            return false;
+        }
+        activeA_ = uidA;
+        activeB_ = uidB;
+        routing_ = !dual_ || dual_->selected();
+        devicesDirty_ = true;
+        statusMessage_ = dual_ ? "AudioSplit 双音响" : "全局分频（安装 AudioSplitOutput.pkg 可切换输出）";
         return true;
     }
 }
 
 void MacOSAudioBackend::stop() {
     std::lock_guard<std::mutex> lock(stateMutex_);
+    stopLocked();
+}
+
+void MacOSAudioBackend::stopLocked() {
+    routing_ = false;
     running_.store(false, std::memory_order_release);
 
     if (deviceBID_ != kAudioObjectUnknown && ioProcB_ != nullptr) {
@@ -623,7 +697,21 @@ void MacOSAudioBackend::stop() {
         tapID_ = kAudioObjectUnknown;
     }
 
+    dual_.reset();
     statusMessage_ = "已停止（系统音频直通）";
+}
+
+bool MacOSAudioBackend::syncMasterVolume(double& gainDb) {
+    std::unique_lock<std::mutex> lock(stateMutex_, std::try_to_lock);
+    if (!lock || !dual_) return false;
+
+    if (missedChecks_ > 0) return false;
+    bool selected = routing_.load();
+    const bool changed = dual_->sync(gainDb, selected);
+    if (routing_.exchange(selected) != selected) devicesDirty_ = true;
+    statusMessage_ = !selected ? "单设备直通 · 可在系统声音中选回 AudioSplit 双音响"
+        : singleDeviceMode_ ? "AudioSplit 双音响 · 单设备混合" : "AudioSplit 双音响 · 分频中";
+    return changed;
 }
 
 bool MacOSAudioBackend::isRunning() const {
@@ -644,7 +732,7 @@ EngineTelemetry MacOSAudioBackend::getTelemetry(const DSPEngine* engine) const {
         t.bufferFrames = 512;
         t.statusMessage = "正在初始化音频流...";
     }
-    if (engine) {
+    if (engine && isRouting()) {
         engine->readMeters(t.inputMeter, t.outputMeters);
     }
     return t;
@@ -652,7 +740,7 @@ EngineTelemetry MacOSAudioBackend::getTelemetry(const DSPEngine* engine) const {
 
 // Stage 1: Isolated Tap Capture -> lock-free tapRing
 OSStatus MacOSAudioBackend::handleAudioIO_Tap(const AudioBufferList* inInputData) {
-    if (!running_.load(std::memory_order_acquire) || !inInputData || inInputData->mNumberBuffers == 0) {
+    if (!isRouting() || !inInputData || inInputData->mNumberBuffers == 0) {
         return noErr;
     }
 
@@ -728,36 +816,25 @@ OSStatus MacOSAudioBackend::handleAudioIO_A(AudioBufferList* outOutputData,
     if (numFrames == 0) return noErr;
     if (numFrames > kMaxScratchFrames) numFrames = kMaxScratchFrames;
 
-    // 1. Pull captured system audio from tapRing with bounded low latency (~1024 frames target)
-    const uint64_t wPos = tapWritePos_.load(std::memory_order_acquire);
-    uint64_t avail = (wPos >= tapReadPos_) ? (wPos - tapReadPos_) : 0;
-
-    // If tapRing backed up > 3072 samples (~64ms), jump forward cleanly to keep low latency
-    if (avail > 3072) {
-        tapReadPos_ = wPos - 1024;
-        avail = 1024;
+    if (!routing_.load(std::memory_order_acquire)) {
+        for (UInt32 i = 0; i < outOutputData->mNumberBuffers; ++i) {
+            auto& b = outOutputData->mBuffers[i];
+            if (b.mData) std::memset(b.mData, 0, b.mDataByteSize);
+        }
+        if (wasRoutingA_) {
+            wasRoutingA_ = false;
+            engine_->reset();
+            captureReader_.reset(tapWritePos_.load(std::memory_order_acquire));
+            writeCursorA_ = 0;
+            anchorSeq_.store(0, std::memory_order_release);
+        }
+        return noErr;
     }
 
-    if (avail >= numFrames) {
-        for (size_t i = 0; i < numFrames; ++i) {
-            const size_t slot = (tapReadPos_ + i) & kRingMask;
-            inL_[i] = tapRingL_[slot];
-            inR_[i] = tapRingR_[slot];
-        }
-        tapReadPos_ += numFrames;
-    } else {
-        // Not enough tap frames yet (e.g., idle silence or startup): feed zeros smoothly
-        std::fill_n(inL_.data(), numFrames, 0.0f);
-        std::fill_n(inR_.data(), numFrames, 0.0f);
-        if (avail > 0) {
-            for (size_t i = 0; i < avail; ++i) {
-                const size_t slot = (tapReadPos_ + i) & kRingMask;
-                inL_[i] = tapRingL_[slot];
-                inR_[i] = tapRingR_[slot];
-            }
-            tapReadPos_ += avail;
-        }
-    }
+    wasRoutingA_ = true;
+
+    captureReader_.pull(tapRingL_, tapRingR_, tapWritePos_.load(std::memory_order_acquire),
+                        inL_.data(), inR_.data(), numFrames, tapRatio_);
 
     // 2. Run lock-free real-time DSP engine
     engine_->process(inL_.data(),
@@ -820,7 +897,8 @@ OSStatus MacOSAudioBackend::handleAudioIO_B(AudioBufferList* outOutputData,
     if (numFrames == 0) return noErr;
     if (numFrames > kMaxScratchFrames) numFrames = kMaxScratchFrames;
 
-    if (!running_.load(std::memory_order_acquire)) {
+    if (!isRouting()) {
+        readBInitialized_ = false;
         for (UInt32 b = 0; b < outOutputData->mNumberBuffers; ++b) {
             if (outOutputData->mBuffers[b].mData) {
                 std::memset(outOutputData->mBuffers[b].mData, 0, outOutputData->mBuffers[b].mDataByteSize);

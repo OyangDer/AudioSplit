@@ -1,3 +1,4 @@
+#include "../core/capture_reader.h"
 #include "../core/dsp_engine.h"
 #include "../core/preset_store.h"
 
@@ -106,6 +107,40 @@ void testTweeterSplitPreset() {
     assert(b10k < -40.0);
 }
 
+void testCaptureClockDrift() {
+    for (double ratio : {1.0, 48000.0 / 44100, 0.5}) {
+        for (double drift : {0.9998, 1.0002}) {
+            CaptureReader reader;
+            std::array<float, 32768> ring{};
+            float left[512], right[512];
+            uint64_t end = 0;
+            float previous = 0;
+            bool started = false;
+            // 192-frame tap, 512-frame DAC. Alternate early and late callbacks.
+            for (int tick = 1; tick <= 6000; ++tick) {
+                const double due = tick * 512 * ratio * drift - (tick % 7 == 0 ? 192 : 0);
+                while (end + 192 <= due) {
+                    for (int i = 0; i < 192; ++i, ++end)
+                        ring[end % ring.size()] = std::sin(0.05 * double(end));
+                }
+                const bool ok = reader.pull(ring, ring, end, left, right, 512, ratio);
+                if (!started && !ok) continue;
+                assert(ok);
+                started = true;
+                for (float sample : left) {
+                    assert(std::abs(previous - sample) < 0.07);
+                    previous = sample;
+                }
+            }
+            assert(started);
+            reader.reset(end);
+            assert(!reader.pull(ring, ring, end, left, right, 512, ratio));
+            for (float sample : left) assert(sample == 0);
+        }
+    }
+    std::cout << "[Capture] 192/512 frames, clock drift, rate conversion and reset passed.\n";
+}
+
 void testPresetJsonRoundTrip() {
     AppState orig = PresetStore::createDefaultState();
     orig.config.deviceUids = {"USB-DAC-A", "BuiltIn-3.5mm"};
@@ -139,6 +174,7 @@ void testPresetJsonRoundTrip() {
 } // namespace
 
 int main() {
+    testCaptureClockDrift();
     testSubwooferCrossover();
     testTweeterSplitPreset();
     testPresetJsonRoundTrip();

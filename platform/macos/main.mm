@@ -4,6 +4,7 @@
 #include "../../core/app_controller.h"
 #include "../audio_backend.h"
 #include "room_calibrator.h"
+#include "driver/output.h"
 
 #include <algorithm>
 #include <cmath>
@@ -34,7 +35,11 @@ static std::string ensureStateFilePath() {
 @implementation AudioSplitAppDelegate {
     std::unique_ptr<audiosplit::AppController> _controller;
     dispatch_queue_t _controlQueue;
+    dispatch_source_t _serviceTimer;
     BOOL _menuIsOpen;
+    BOOL _lastRouting;
+    BOOL _lastRunning;
+    __weak NSSlider* _masterSlider;
 }
 
 - (void)setupMainMenu {
@@ -68,7 +73,9 @@ static std::string ensureStateFilePath() {
 - (void)rebuildStatusMenu {
     if (!self.statusItem || !_controller || _menuIsOpen) return;
     const bool running = _controller->isEngineRunning();
-    self.statusItem.button.title = running ? @"🔊 分频中" : @"🔈 分频";
+    _lastRunning = running;
+    _lastRouting = _controller->isRouting();
+    self.statusItem.button.title = !running ? @"🔈 分频" : _lastRouting ? @"🔊 分频中" : @"🔈 直通";
 
     NSMenu* menu = [[NSMenu alloc] init];
     menu.delegate = self;
@@ -86,7 +93,7 @@ static std::string ensureStateFilePath() {
     // Native overall 2.1 Master Volume slider (0-100% perceptual nonlinear loudness taper)
     {
         double curDb = _controller->masterGainDb();
-        double curPct = (curDb <= -59.5) ? 0.0 : std::clamp(std::round(std::pow(10.0, curDb / 30.0) * 100.0), 0.0, 100.0);
+        double curPct = std::round(audiosplit::dbToVolume(curDb) * 100.0);
         NSView* volView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 220, 44)];
         NSTextField* lbl = [NSTextField labelWithString:(curPct <= 0.5
             ? @"整体音量：静音"
@@ -99,6 +106,7 @@ static std::string ensureStateFilePath() {
         NSSlider* slider = [NSSlider sliderWithValue:curPct minValue:0.0 maxValue:100.0 target:self action:@selector(masterVolumeSliderChanged:)];
         slider.frame = NSMakeRect(14, 4, 192, 18);
         slider.continuous = YES;
+        _masterSlider = slider;
         [volView addSubview:slider];
 
         NSMenuItem* volItem = [[NSMenuItem alloc] init];
@@ -163,6 +171,14 @@ static std::string ensureStateFilePath() {
         });
     });
 
+    _serviceTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _controlQueue);
+    dispatch_source_set_timer(_serviceTimer, DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(_serviceTimer, ^{
+        AudioSplitAppDelegate* owner = weakSelf;
+        if (owner && owner->_controller) owner->_controller->serviceDevices();
+    });
+    dispatch_resume(_serviceTimer);
+
     // Window & WKWebView
     NSRect frame = NSMakeRect(0, 0, 1180, 890);
     NSWindowStyleMask style = NSWindowStyleMaskTitled |
@@ -207,9 +223,23 @@ static std::string ensureStateFilePath() {
                                                            repeats:YES
                                                              block:^(NSTimer* _Nonnull timer) {
         if (weakSelf && self->_controller) {
+            if (self->_controller->syncOutput()) {
+                const double db = self->_controller->masterGainDb();
+                const double pct = std::round(audiosplit::dbToVolume(db) * 100);
+                self->_masterSlider.doubleValue = pct;
+                NSTextField* label = [self->_masterSlider.superview viewWithTag:9001];
+                label.stringValue = pct <= 0 ? @"整体音量：静音" :
+                    [NSString stringWithFormat:@"整体音量：%.0f%% (%.1f dB)", pct, db];
+                NSString* js = [NSString stringWithFormat:
+                    @"window.__onAudioSplitVolume && window.__onAudioSplitVolume(%.6f);", db];
+                [self.webView evaluateJavaScript:js completionHandler:nil];
+            }
+            if (self->_lastRouting != self->_controller->isRouting() ||
+                self->_lastRunning != self->_controller->isEngineRunning()) [self rebuildStatusMenu];
             self->_controller->pollTelemetry();
         }
     }];
+    [[NSRunLoop mainRunLoop] addTimer:self.telemetryTimer forMode:NSRunLoopCommonModes];
 }
 
 - (void)userContentController:(WKUserContentController*)userContentController
@@ -238,8 +268,8 @@ static std::string ensureStateFilePath() {
             if (!strongSelf->_controller->isEngineRunning()) {
                 strongSelf->_controller->handleUIMessage("startEngine", "{}");
             }
-            if (!strongSelf->_controller->isEngineRunning()) {
-                NSString* errJson = @"{\"running\":false,\"percent\":0,\"message\":\"请先确保分频引擎已成功启动后再测麦\",\"done\":true,\"ok\":false}";
+            if (!strongSelf->_controller->isRouting()) {
+                NSString* errJson = @"{\"running\":false,\"percent\":0,\"message\":\"请先启动分频并在系统声音中选择 AudioSplit 双音响\",\"done\":true,\"ok\":false}";
                 dispatch_async(dispatch_get_main_queue(), ^{
                     NSString* js = [NSString stringWithFormat:@"window.__onAudioSplitCalibration && window.__onAudioSplitCalibration(%@);", errJson];
                     [strongSelf.webView evaluateJavaScript:js completionHandler:nil];
@@ -308,7 +338,7 @@ static std::string ensureStateFilePath() {
 
 - (void)masterVolumeSliderChanged:(NSSlider*)sender {
     double pct = std::clamp(std::round(sender.doubleValue), 0.0, 100.0);
-    double db = (pct <= 0.5) ? -60.0 : std::max(-60.0, 30.0 * std::log10(pct / 100.0));
+    double db = audiosplit::volumeToDb(pct / 100.0);
     NSTextField* lbl = [sender.superview viewWithTag:9001];
     if (lbl) {
         lbl.stringValue = (pct <= 0.5)
@@ -332,14 +362,13 @@ static std::string ensureStateFilePath() {
         [self.telemetryTimer invalidate];
         self.telemetryTimer = nil;
     }
-    if (_controller) {
-        _controller->stopEngine();
-        _controller.reset();
-    }
     [NSApp terminate:nil];
 }
 
 - (void)applicationWillTerminate:(NSNotification*)notification {
+    [self.telemetryTimer invalidate];
+    if (_serviceTimer) dispatch_source_cancel(_serviceTimer);
+    if (_controlQueue) dispatch_sync(_controlQueue, ^{});
     if (_controller) {
         _controller->stopEngine();
         _controller.reset();

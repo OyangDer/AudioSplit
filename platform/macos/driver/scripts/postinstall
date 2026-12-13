@@ -1,0 +1,6 @@
+#!/bin/sh
+# Reload HAL after installing the output plug-in on the boot volume.
+if [ "$3" = "/" ]; then
+    /usr/bin/killall coreaudiod || true
+fi
+exit 0

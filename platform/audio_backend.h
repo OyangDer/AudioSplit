@@ -38,6 +38,13 @@ public:
     // Register a callback invoked when the OS detects audio devices being plugged/unplugged.
     virtual void setDevicesChangedCallback(std::function<void()> cb) = 0;
 
+    // Periodic maintenance on the same serial queue as start/stop.
+    virtual void serviceDevices() {}
+
+    // Synchronize the virtual output on a control tick. True means the OS changed the gain.
+    virtual bool syncMasterVolume(double& gainDb) { (void)gainDb; return false; }
+    virtual bool isRouting() const { return isRunning(); }
+
     // Optional OS hardware volume control (0.0..1.0) & unmute for devices like 3.5mm Built-in Headphones.
     virtual bool setDeviceHardwareVolume(const std::string& deviceUid, float scalarVolume) {
         (void)deviceUid;

@@ -1280,6 +1280,7 @@
   // Native -> Web entrypoints
   window.__onAudioSplitSnapshot = (snapshot) => {
     appState = snapshot.state;
+    if (appState.config.masterGainDb > -59.5) lastNonZeroMasterDb = appState.config.masterGainDb;
     devices = snapshot.devices || [];
     telemetry = snapshot.telemetry || telemetry;
     renderTopbar();
@@ -1289,8 +1290,20 @@
     updateMeters(telemetry);
   };
 
+  // Don't rebuild the channel controls while the volume keys are held.
+  window.__onAudioSplitVolume = (db) => {
+    if (!appState || !Number.isFinite(db)) return;
+    appState.config.masterGainDb = db;
+    if (db > -59.5) lastNonZeroMasterDb = db;
+    const pct = masterDbToPercent(db);
+    masterGainSlider.value = String(pct);
+    updateMasterSliderVisual(pct);
+    masterGainVal.textContent = formatMasterGain(db);
+  };
+
   window.__onAudioSplitTelemetry = (t) => {
-    const runningChanged = telemetry.running !== t.running || telemetry.errorMessage !== t.errorMessage;
+    const runningChanged = telemetry.running !== t.running || telemetry.errorMessage !== t.errorMessage ||
+      telemetry.statusMessage !== t.statusMessage;
     telemetry = t;
     updateMeters(t);
     if (runningChanged) {

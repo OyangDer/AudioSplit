@@ -29,6 +29,9 @@ public:
 
     // Direct native menu bar / tray helpers.
     bool isEngineRunning() const;
+    bool isRouting() const { return backend_ && backend_->isRouting(); }
+    bool syncOutput();
+    void serviceDevices() { if (backend_) backend_->serviceDevices(); }
     void toggleEngine();
     void stopEngine();
     void applyPresetById(const std::string& presetId);

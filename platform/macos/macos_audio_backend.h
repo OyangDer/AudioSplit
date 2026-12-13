@@ -1,6 +1,8 @@
 #pragma once
 
 #include "../audio_backend.h"
+#include "dual_output.h"
+#include "../../core/capture_reader.h"
 #include <CoreAudio/CoreAudio.h>
 #include <array>
 #include <atomic>
@@ -24,6 +26,9 @@ public:
     bool isRunning() const override;
     EngineTelemetry getTelemetry(const DSPEngine* engine) const override;
     void setDevicesChangedCallback(std::function<void()> cb) override;
+    void serviceDevices() override;
+    bool syncMasterVolume(double& gainDb) override;
+    bool isRouting() const override { return isRunning() && routing_.load(); }
     bool setDeviceHardwareVolume(const std::string& deviceUid, float scalarVolume) override;
 
     // 3-Stage Isolated IOProc callbacks:
@@ -55,6 +60,14 @@ private:
     mutable std::mutex stateMutex_;
     mutable std::mutex cbMutex_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> routing_{false};
+    std::unique_ptr<DualOutput> dual_;
+    void stopLocked();
+    bool startLocked(const std::string& uidA, const std::string& uidB, DSPEngine* engine,
+                     std::string& error, bool keepDirect, bool recovering);
+    std::string activeA_, activeB_;
+    int missedChecks_ = 0;
+    std::atomic<bool> devicesDirty_{false};
     std::atomic<bool> suppressDeviceListener_{false};
     DSPEngine* engine_ = nullptr;
 
@@ -85,7 +98,9 @@ private:
     std::array<float, kRingCapacity> tapRingL_{};
     std::array<float, kRingCapacity> tapRingR_{};
     std::atomic<uint64_t> tapWritePos_{0};
-    uint64_t tapReadPos_ = 0;
+    CaptureReader captureReader_;
+    double tapRatio_ = 1.0;
+    bool wasRoutingA_ = false;
 
     // Pre-allocated scratch buffers for IOProc A
     std::array<float, kMaxScratchFrames> inL_{};
